@@ -1,0 +1,3885 @@
+import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
+
+let app = null;
+const seqs = { connect: 0, state: 0, worker: 0, thread: 0, artifact: 0, rules: 0 };
+const timers = { poll: null, toast: null, confirm: null, playback: null };
+const htmlCache = new WeakMap();
+const POLL_MS = 2800;
+
+const RULE_TEMPLATES = {
+  "codex-review-dsh": `## Codex 审核 DSH 产出
+- DSH 负责快速实现与测试补全；涉及跨模块边界或安全校验的改动，完成后由 Codex worker 复核 diff。
+- 复核只报真实 bug、边界遗漏和回归风险，不改无关风格。`,
+  "worker-rules": `## Worker Rules
+- 仅修改分配给自己的 ownedPaths；需要改外部文件前先在 #main 说明原因并等确认。
+- 汇报结论附真实命令输出或 artifact://<id>，避免粘贴大段日志刷屏。
+- 完成后在开头标注 [done]，受阻标注 [blocked]。`,
+  "no-push": `## 禁止自动 git push
+- 未经用户明确许可，不得执行 git push、force push、创建 PR 或发布包操作。
+- 可以执行本地 git status、git diff 和经授权的本地提交。`,
+};
+
+const BEE_KEY_MAP = {
+  A: "wingShade",
+  M: "wingShade",
+  C: "wingLight",
+  B: "white",
+  K: "outline",
+  N: "shade",
+  Q: "body",
+  O: "light",
+  S: "spec",
+  P: "stripeLight",
+  R: "stripeMid",
+  T: "stripeDark",
+  U: "blush1",
+  V: "blush2",
+  E: "crownTop",
+  I: "crownMid",
+  H: "crownDark",
+  J: "crownGem",
+};
+
+// Exact 18x16 pixel-art queen bee sampled from reference media_1798181434360_3e5c38db.png
+const BEE_QUEEN_ROWS = [
+  "..........AA......",
+  ".........ABCAAA...",
+  "........ACCCAACA..",
+  "....E...ACCAACCA..",
+  "..E.E.E.ACA.ACA...",
+  "..HIJIHKAAMKKAA...",
+  "..NNOOOPPQQRKK....",
+  ".NOOSSSPPOQRRNK...",
+  "NQOOSOOPPQQRRQNK..",
+  "NQOBTOOORQQRRNNK..",
+  "KQQTTQQQRQQRTNNKKK",
+  "KUVQQQQQRQQTTNNK..",
+  "KNQQQQQRRNNTTNNK..",
+  ".KNNNNNTTNNTTNK...",
+  "..KKNNNTTNNTKK....",
+  "....KKKKKKKK......",
+];
+
+// Crownless matching 18x16 worker bee silhouette
+const BEE_WORKER_ROWS = BEE_QUEEN_ROWS.map((row, r) =>
+  r === 3 ? "........ACCAACCA.."
+  : r === 4 ? "........ACA.ACA..."
+  : r === 5 ? "...KKKKKAAMKKAA..."
+  : row
+);
+
+function compileSpriteRows(rows) {
+  const body = [];
+  const wings = [];
+  const isWingCell = (x, y, key) =>
+    key === "wingShade" || key === "wingLight" || (y <= 5 && x >= 8 && key === "white");
+  for (let y = 0; y < rows.length; y++) {
+    const row = rows[y];
+    let x = 0;
+    while (x < row.length) {
+      const ch = row[x];
+      const key = BEE_KEY_MAP[ch];
+      if (!key) { x++; continue; }
+      const wing = isWingCell(x, y, key);
+      let w = 1;
+      while (x + w < row.length) {
+        const nk = BEE_KEY_MAP[row[x + w]];
+        if (nk !== key || isWingCell(x + w, y, nk) !== wing) break;
+        w++;
+      }
+      (wing ? wings : body).push([x, y, w, 1, key]);
+      x += w;
+    }
+  }
+  return { body, wings };
+}
+
+const BEE_QUEEN_SPRITE = compileSpriteRows(BEE_QUEEN_ROWS);
+const BEE_WORKER_SPRITE = compileSpriteRows(BEE_WORKER_ROWS);
+
+const BEE_PALETTES = {
+  coordinator: {
+    bg: "#1c1b22",
+    outline: "#451c1e",
+    shade: "#b1502f",
+    body: "#e9c34a",
+    light: "#f8e081",
+    spec: "#fef5ce",
+    stripeLight: "#5c4a3d",
+    stripeMid: "#392423",
+    stripeDark: "#221016",
+    blush1: "#f1ad64",
+    blush2: "#f69e74",
+    white: "#ffffff",
+    wingShade: "#8294b1",
+    wingLight: "#c8cdd6",
+    crownTop: "#ffe9a6",
+    crownMid: "#f7ce5c",
+    crownDark: "#ca8b2b",
+    crownGem: "#e4566a",
+  },
+  silver: {
+    bg: "transparent",
+    outline: "#4b5563",
+    shade: "#9ca3af",
+    body: "#d1d5db",
+    light: "#e5e7eb",
+    spec: "#f9fafb",
+    stripeLight: "#6b7280",
+    stripeMid: "#4b5563",
+    stripeDark: "#374151",
+    blush1: "#cbd5e1",
+    blush2: "#d1d5db",
+    white: "#ffffff",
+    wingShade: "#94a3b8",
+    wingLight: "#e2e8f0",
+    crownTop: "#f3f4f6",
+    crownMid: "#d1d5db",
+    crownDark: "#9ca3af",
+    crownGem: "#9ca3af",
+  },
+  workers: [
+    // Lavender
+    {
+      bg: "#eef2ff",
+      outline: "#2b1e4a",
+      shade: "#6d5bd0",
+      body: "#9b8cf7",
+      light: "#c4baff",
+      spec: "#ede9fe",
+      stripeLight: "#4c3d75",
+      stripeMid: "#332557",
+      stripeDark: "#1f1538",
+      blush1: "#f0abfc",
+      blush2: "#f472b6",
+      white: "#ffffff",
+      wingShade: "#8ea4c8",
+      wingLight: "#dbe6f5",
+    },
+    // Sky
+    {
+      bg: "#e0f2fe",
+      outline: "#173042",
+      shade: "#2b82b5",
+      body: "#56bce6",
+      light: "#9be0fa",
+      spec: "#e0f7ff",
+      stripeLight: "#335469",
+      stripeMid: "#213a4a",
+      stripeDark: "#132430",
+      blush1: "#f9a8d4",
+      blush2: "#fb7185",
+      white: "#ffffff",
+      wingShade: "#8aa6c4",
+      wingLight: "#dbeafe",
+    },
+    // Mint
+    {
+      bg: "#ecfdf5",
+      outline: "#14382c",
+      shade: "#248f6e",
+      body: "#4fd1a1",
+      light: "#96ebd0",
+      spec: "#dcfff2",
+      stripeLight: "#2e594a",
+      stripeMid: "#1e3f34",
+      stripeDark: "#122620",
+      blush1: "#fda4af",
+      blush2: "#fb7185",
+      white: "#ffffff",
+      wingShade: "#8aa4b8",
+      wingLight: "#dce8f2",
+    },
+    // Honey-gold
+    {
+      bg: "#fef9c3",
+      outline: "#451c1e",
+      shade: "#b1502f",
+      body: "#e9c34a",
+      light: "#f8e081",
+      spec: "#fef5ce",
+      stripeLight: "#5c4a3d",
+      stripeMid: "#392423",
+      stripeDark: "#221016",
+      blush1: "#f1ad64",
+      blush2: "#f69e74",
+      white: "#ffffff",
+      wingShade: "#8294b1",
+      wingLight: "#c8cdd6",
+    },
+    // Rose-peach
+    {
+      bg: "#fce7f3",
+      outline: "#471a2b",
+      shade: "#c24b73",
+      body: "#f27fa6",
+      light: "#fdb3cc",
+      spec: "#ffe4ee",
+      stripeLight: "#693648",
+      stripeMid: "#472230",
+      stripeDark: "#2b121c",
+      blush1: "#fb923c",
+      blush2: "#f43f5e",
+      white: "#ffffff",
+      wingShade: "#8fa2bd",
+      wingLight: "#e0e7f3",
+    },
+  ],
+};
+
+const state = {
+  connected: false,
+  connecting: false,
+  canCallServer: true,
+  hostTheme: null,
+
+  data: null,
+  swarm: null,
+  contextId: null,
+  explicitSwarmId: null,
+
+  view: "overview", // "overview" | "board" | "members" | "graph"
+  autoRefresh: true,
+  refreshing: false,
+
+  // Overview
+  progressOpen: false,
+  expandedWorkstreams: new Set(),
+  timelineIdx: null, // null = latest
+  timelineCompare: false,
+
+  // Board
+  selectedChannel: "all", // "all" | channel name
+  composerChannel: "main",
+  boardFilterOpen: false,
+  boardQuery: "",
+  createChOpen: false,
+  channelDrafts: new Map(),
+  channelSilent: new Map(),
+  expandedMsgs: new Set(),
+  boardAtBottom: true,
+  openThreadRoot: null,
+  threadData: null,
+  threadLoading: false,
+  threadError: null,
+  threadDrafts: new Map(),
+  threadSilent: new Map(),
+
+  // Members
+  membersQuery: "",
+  showRetiredMembers: true,
+  selectedWorker: null,
+  inspectorOpen: false,
+  workerTab: "stream", // "stream" | "output" | "git"
+  workerRaw: false,
+  workerDetail: null,
+  workerLoading: false,
+  workerError: null,
+  workerDrafts: new Map(),
+  expandedSteps: new Set(),
+
+  // Graph & Replay
+  graphMode: "hive", // "hive" | "mentions"
+  mentionsHideInactive: false,
+  mentionsExpandAll: false,
+  pbCursor: null, // null = live head, integer = 0..posts.length-1
+  pbPlaying: false,
+  pbPacing: "even", // "even" | "real"
+  pbSpeed: 1,
+
+  // Utility Drawer
+  drawerOpen: false,
+  drawerTab: "swarm",
+  capDraft: null,
+  capEditing: false,
+  capBusy: false,
+
+  // Rules
+  rules: {
+    loaded: false,
+    loading: false,
+    saving: false,
+    dirty: false,
+    content: "",
+    savedContent: "",
+    path: "rules/AGENTS.local.md",
+    status: "",
+    error: null,
+  },
+
+  // Artifact Modal
+  artifactModal: {
+    open: false,
+    id: null,
+    loading: false,
+    error: null,
+    data: null,
+    mode: "md",
+  },
+
+  confirm: null,
+  busyAction: false,
+  error: null,
+};
+
+const $ = (id) => document.getElementById(id);
+const ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC_MAP[c]);
+
+function setHtml(el, html) {
+  if (!el) return;
+  if (htmlCache.get(el) === html) return;
+  htmlCache.set(el, html);
+  el.innerHTML = html;
+}
+
+function showToast(msg, isError = false) {
+  const el = $("toast");
+  if (!el) return;
+  el.textContent = String(msg || "");
+  el.classList.toggle("error", Boolean(isError));
+  el.classList.remove("hidden");
+  clearTimeout(timers.toast);
+  timers.toast = setTimeout(() => el.classList.add("hidden"), isError ? 3600 : 2200);
+}
+
+function setConfirm(kind, id) {
+  clearTimeout(timers.confirm);
+  state.confirm = { kind, id, ts: Date.now() };
+  timers.confirm = setTimeout(() => {
+    if (state.confirm?.kind === kind && state.confirm?.id === id) {
+      state.confirm = null;
+      renderDynamic();
+    }
+  }, 4000);
+}
+const isConfirmed = (kind, id) => state.confirm?.kind === kind && String(state.confirm?.id ?? "") === String(id ?? "");
+function clearConfirm() { clearTimeout(timers.confirm); state.confirm = null; }
+
+/* ============================
+   Formatters & Safe Helpers
+   ============================ */
+function hashStr(str) {
+  let h = 2166136261;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function beePalette(name, { isCoordinator = false, silver = false } = {}) {
+  if (silver) return BEE_PALETTES.silver;
+  if (isCoordinator || name === "coordinator") return BEE_PALETTES.coordinator;
+  return BEE_PALETTES.workers[hashStr(name) % BEE_PALETTES.workers.length];
+}
+
+function beeGlyphElements(pal, { x = 0, y = 0, scale = 1, opacity = 1, isCoordinator = false, working = false, seed = "" } = {}) {
+  const sprite = isCoordinator ? BEE_QUEEN_SPRITE : BEE_WORKER_SPRITE;
+  const renderRects = (list) => list.map(([px, py, w, h, key]) =>
+    `<rect x="${px}" y="${py}" width="${w}" height="${h}" fill="${pal[key] || pal.body}"/>`
+  ).join("");
+  const inner = `<g class="bee-bob">${renderRects(sprite.body)}<g class="bee-wings">${renderRects(sprite.wings)}</g></g>`;
+  const delayStyle = working ? ` style="--bee-delay:${-(hashStr(seed || (isCoordinator ? "coordinator" : "worker")) % 900)}ms"` : "";
+  const cls = working ? ` class="bee-working"` : "";
+  if (x === 0 && y === 0 && scale === 1 && opacity === 1) {
+    return working ? `<g${cls}${delayStyle}>${inner}</g>` : inner;
+  }
+  return `<g${cls}${delayStyle} transform="translate(${x} ${y}) scale(${scale})" opacity="${opacity}" shape-rendering="crispEdges">${inner}</g>`;
+}
+
+function beeAvatarHtml(name, { size = "md", role = null, statusBadge = null, working = false, sleepy = false } = {}) {
+  const isCoord = role === "coordinator" || name === "coordinator";
+  const pal = beePalette(name, { isCoordinator: isCoord });
+  const bgStyle = isCoord ? "" : `background:${pal.bg};`;
+  const badgeHtml = statusBadge ? `<span class="bee-status-badge ${esc(statusBadge)}" aria-hidden="true"></span>` : "";
+  const zHtml = sleepy ? `<span class="bee-z-mark" aria-hidden="true">Z</span>` : "";
+  return `<span class="bee-tile ${size} ${isCoord ? "coord" : ""}" style="${bgStyle}" aria-hidden="true">${zHtml}<svg viewBox="0 -2 18 19" style="overflow:visible" shape-rendering="crispEdges">${beeGlyphElements(pal, { isCoordinator: isCoord, working: Boolean(working), seed: name })}</svg>${badgeHtml}</span>`;
+}
+
+function basename(p) {
+  if (!p) return "";
+  const s = String(p).replace(/[\\/]+$/, "");
+  const parts = s.split(/[\\/]/);
+  return parts[parts.length - 1] || s;
+}
+
+function fmtBytes(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return "0 B";
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10240 ? 1 : 0)} KB`;
+  return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fmtTokens(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return "0";
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 1 : 2)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(v >= 100_000 ? 0 : 1)}k`;
+  return String(Math.round(v));
+}
+
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = typeof ts === "number" ? new Date(ts) : new Date(String(ts));
+  if (Number.isNaN(d.getTime())) return String(ts).slice(11, 16) || "";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function fmtWeekdayTime(ts) {
+  if (!ts) return "";
+  const d = typeof ts === "number" ? new Date(ts) : new Date(String(ts));
+  if (Number.isNaN(d.getTime())) return fmtTime(ts);
+  const days = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  return `${days[d.getDay()]}${fmtTime(d.getTime())}`;
+}
+
+function fmtSpanDuration(ms) {
+  const s = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return remS > 0 ? `${m}m ${remS}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+}
+
+function fmtDuration(ms) {
+  const v = Number(ms);
+  if (!Number.isFinite(v) || v < 0) return "";
+  return v < 1000 ? `${Math.round(v)}ms` : `${(v / 1000).toFixed(v < 10000 ? 1 : 0)}s`;
+}
+
+function fmtError(err) {
+  if (!err) return "";
+  if (typeof err === "string") return err;
+  if (typeof err === "object") return err.message || err.code || err.kind || "执行异常";
+  return String(err);
+}
+
+function shortPath(p) {
+  const s = String(p || "").trim();
+  if (!s) return "";
+  if (s.length <= 22) return s;
+  const parts = s.split("/").filter(Boolean);
+  if (parts.length >= 2) return parts.slice(-2).join("/");
+  return `…${s.slice(-18)}`;
+}
+
+function truncateText(str, max) {
+  const s = String(str || "").replace(/\s+/g, " ").trim();
+  return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
+}
+
+function stripMarkdownPreview(str) {
+  return String(str || "")
+    .replace(/```[\s\S]*?```/g, "[代码]")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/^#+\s*/gm, "")
+    .replace(/^\s*[-*]\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const normalizeEngine = (e) => (String(e || "codex").toLowerCase() === "dsh" ? "dsh" : "codex");
+const engineLabel = (e) => (normalizeEngine(e) === "dsh" ? "DSH" : "Codex");
+const engineTag = (e, role) => (role === "coordinator" ? "" : `<span class="engine-tag ${normalizeEngine(e)}">${engineLabel(e)}</span>`);
+
+function postMentionsMemberForPlayback(p, m) {
+  if (!p || !m) return false;
+  const mentions = p.mentions && typeof p.mentions === "object" ? p.mentions : null;
+  if (mentions) {
+    if (mentions.all && m.collab !== false && !m.pure) return true;
+    const list = Array.isArray(mentions.members) ? mentions.members : [];
+    if (list.includes(m.name) || (m.group && list.includes(m.group))) return true;
+    return false;
+  }
+  const text = String(p.text || "");
+  if (m.collab !== false && !m.pure && /(?<![A-Za-z0-9_.-])@all(?![A-Za-z0-9_-])/i.test(text)) return true;
+  const re = /(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,31})(?![A-Za-z0-9_-])/gi;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    const tok = match[1].toLowerCase();
+    if (tok === m.name.toLowerCase() || (m.group && tok === m.group.toLowerCase())) return true;
+  }
+  return false;
+}
+
+function isMemberTaskDone(m, { posts = null, upToSeq = null } = {}) {
+  if (!m || m.role === "coordinator") return false;
+  const isHist = upToSeq != null;
+  const srcPosts = Array.isArray(posts) ? posts : getBoard();
+
+  if (!isHist) {
+    if (m.killed || m.state === "killed") return true;
+    if (m.lastError || m.retrying || m.state === "retrying" || m.state === "working" || m.state === "running" || m.queued || m.queueInfo) return false;
+    const s = String(m.state || "").toLowerCase();
+    if (s === "done" || s === "completed") return true;
+    if (typeof m.taskDone === "boolean") return m.taskDone;
+
+    let lastDoneSeq = 0;
+    let lastBlockedSeq = 0;
+    for (const p of srcPosts) {
+      if (p.agent !== m.name || p.silent) continue;
+      const text = String(p.text || "");
+      if (/\[done\]/i.test(text)) lastDoneSeq = p.seq;
+      if (/\[blocked\]/i.test(text)) lastBlockedSeq = p.seq;
+    }
+    const wokenAfter = (seq) => srcPosts.some((p) => {
+      if (p.seq <= seq || p.agent === m.name || p.agent === "monitor" || p.silent || p.kind === "stall") return false;
+      if (p.agent === "coordinator" && /^\[done\](?:\s|$)/i.test(String(p.text || "").trim())) return false;
+      return postMentionsMemberForPlayback(p, m);
+    });
+    if (lastDoneSeq > 0 && lastDoneSeq > lastBlockedSeq && !wokenAfter(lastDoneSeq)) return true;
+    if ((m.pure || m.collab === false) && (m.turns || 0) >= 1 && lastBlockedSeq <= lastDoneSeq) {
+      return !wokenAfter(m.last_post_seq || m.read_seq || 0);
+    }
+    if (Boolean(state.swarm?.meta?.doneAt) && (m.turns || 0) >= 1 && lastBlockedSeq <= lastDoneSeq) return true;
+    return false;
+  }
+
+  let lastDoneSeq = 0;
+  let lastBlockedSeq = 0;
+  let hasMemberPost = false;
+  let hasBrief = false;
+  let coordClosedAt = 0;
+  for (const p of srcPosts) {
+    if (p.seq > upToSeq) continue;
+    if (p.agent === m.name && !p.silent) {
+      hasMemberPost = true;
+      const text = String(p.text || "");
+      if (/\[done\]/i.test(text)) lastDoneSeq = p.seq;
+      if (/\[blocked\]/i.test(text)) lastBlockedSeq = p.seq;
+    } else if (p.agent === "coordinator") {
+      const trimmed = String(p.text || "").trim();
+      const hasAnyMention = Boolean(p.mentions?.all || (p.mentions?.members || []).length || (p.mentions?.channels || []).length);
+      if (!p.silent && /^\[done\](?:\s|$)/i.test(trimmed) && !hasAnyMention) coordClosedAt = p.seq;
+      if (p.kind === "brief" && postMentionsMemberForPlayback(p, m)) hasBrief = true;
+    }
+  }
+  const wokenAfter = (seq) => srcPosts.some((p) => {
+    if (p.seq <= seq || p.seq > upToSeq || p.agent === m.name || p.agent === "monitor" || p.silent || p.kind === "stall") return false;
+    if (p.agent === "coordinator" && /^\[done\](?:\s|$)/i.test(String(p.text || "").trim())) return false;
+    return postMentionsMemberForPlayback(p, m);
+  });
+  if (lastDoneSeq > 0 && lastDoneSeq > lastBlockedSeq && !wokenAfter(lastDoneSeq)) return true;
+  if ((m.pure || m.collab === false) && hasMemberPost && lastBlockedSeq <= lastDoneSeq) {
+    const lastSelfSeq = srcPosts.reduce((mx, p) => (p.seq <= upToSeq && p.agent === m.name && !p.silent ? Math.max(mx, p.seq) : mx), 0);
+    if (!wokenAfter(lastSelfSeq)) return true;
+  }
+  if (coordClosedAt > 0 && (hasMemberPost || hasBrief) && !m.lastError && lastBlockedSeq <= lastDoneSeq) return true;
+  return false;
+}
+
+function memberStateKey(m) {
+  if (!m) return "idle";
+  if (m.killed || m.state === "killed") return "killed";
+  if (m.lastError && m.state !== "working" && !m.retrying) return "error";
+  if (m.retrying || m.state === "retrying") return "retrying";
+  if ((m.queueInfo || m.queued) && m.state !== "working") return "queued";
+  const s = String(m.state || "").toLowerCase();
+  if (s === "working" || s === "running") return "working";
+  if (s === "done" || s === "completed" || isMemberTaskDone(m)) return "done";
+  if (s === "waiting" || s === "parked") return "waiting";
+  return "idle";
+}
+
+function memberStateLabel(m) {
+  const k = memberStateKey(m);
+  if (k === "working") return "运行中";
+  if (k === "retrying") return m.retryCount ? `重试中 #${m.retryCount}` : "重试中";
+  if (k === "queued") return m.queueInfo?.reason === "path_lock_conflict" ? "等锁" : "排队中";
+  if (k === "error") return "异常";
+  if (k === "killed") return "已退役";
+  if (k === "done") return "已完成";
+  return "待命";
+}
+
+function memberBadge(m) {
+  const k = memberStateKey(m);
+  if (k === "working" || k === "error" || k === "queued" || k === "retrying") return k;
+  return null;
+}
+
+function getMembers() {
+  const list = state.swarm?.members;
+  if (Array.isArray(list)) return list;
+  if (list && typeof list === "object") return Object.values(list);
+  return [];
+}
+
+const findMember = (name) => getMembers().find((m) => m.name === name) || null;
+const getBoard = () => (Array.isArray(state.swarm?.board) ? state.swarm.board : []);
+
+function getChannels() {
+  const raw = state.swarm?.channels;
+  const board = getBoard();
+  const counts = new Map();
+  for (const p of board) {
+    if (p.replyTo != null || p.rootSeq != null) continue;
+    const ch = p.channel || "main";
+    counts.set(ch, (counts.get(ch) || 0) + 1);
+  }
+  const map = new Map();
+  if (Array.isArray(raw)) {
+    for (const c of raw) {
+      if (typeof c === "string") map.set(c, { name: c, topic: "", archived: false, postCount: counts.get(c) || 0 });
+      else if (c?.name) map.set(c.name, { name: c.name, topic: c.topic || "", archived: Boolean(c.archived), postCount: c.postCount ?? (counts.get(c.name) || 0) });
+    }
+  } else if (raw && typeof raw === "object") {
+    for (const [k, c] of Object.entries(raw)) {
+      const name = c?.name || k;
+      map.set(name, { name, topic: c?.topic || "", archived: Boolean(c?.archived), postCount: c?.postCount ?? (counts.get(name) || 0) });
+    }
+  }
+  if (!map.has("main")) map.set("main", { name: "main", topic: "主频道", archived: false, postCount: counts.get("main") || 0 });
+  for (const [ch, cnt] of counts.entries()) {
+    if (!map.has(ch)) map.set(ch, { name: ch, topic: "", archived: false, postCount: cnt });
+  }
+  const list = [...map.values()];
+  list.sort((a, b) => (a.name === "main" ? -1 : b.name === "main" ? 1 : a.archived !== b.archived ? (a.archived ? 1 : -1) : a.name.localeCompare(b.name)));
+  return list;
+}
+
+function getPermissionChips(m, { compact = false } = {}) {
+  if (!m || m.role === "coordinator") return "";
+  const chips = [];
+  const sandbox = m.sandbox || "read-only";
+  const paths = Array.isArray(m.ownedPaths) ? m.ownedPaths.filter(Boolean) : [];
+  if (sandbox === "danger-full-access") {
+    const detached = Array.isArray(m.ownedPaths) && m.ownedPaths.length === 0;
+    chips.push(`<span class="chip danger" title="${detached ? "完全权限（无本地写锁，用于远程/外部操作）" : "完全权限"}">${detached ? "Full · 无锁" : "Full"}</span>`);
+  } else if (sandbox === "workspace-write") {
+    if (paths.length === 0 || (paths.length === 1 && paths[0] === "*")) {
+      chips.push(`<span class="chip ghost">W · *</span>`);
+    } else {
+      const label = compact ? shortPath(paths[0]) : paths.slice(0, 2).map(shortPath).join(", ");
+      const extra = paths.length > (compact ? 1 : 2) ? ` +${paths.length - (compact ? 1 : 2)}` : "";
+      chips.push(`<span class="chip ghost mono" title="${esc(paths.join(", "))}">W · ${esc(label + extra)}</span>`);
+    }
+  } else {
+    chips.push(`<span class="chip">RO</span>`);
+  }
+  if (m.network === true && sandbox !== "danger-full-access") {
+    chips.push(`<span class="chip info" title="允许网络访问">NET</span>`);
+  }
+  if (m.queueInfo?.reason === "path_lock_conflict") {
+    const blk = m.queueInfo.blockingWorker ? `@${m.queueInfo.blockingWorker}` : "其他成员";
+    chips.push(`<span class="chip warning" title="${esc((m.queueInfo.conflictingPaths || []).join(", "))}">等锁 ${esc(blk)}</span>`);
+  } else if (m.queueInfo?.reason === "global_capacity") {
+    chips.push(`<span class="chip warning">排队</span>`);
+  }
+  if (m.canSpawn) chips.push(`<span class="chip info">canSpawn</span>`);
+  if (m.collab === false || m.pure) chips.push(`<span class="chip">纯执行</span>`);
+  if (!compact && m.workspace?.mode === "worktree") chips.push(`<span class="chip ghost">worktree</span>`);
+  if (Array.isArray(m.scopeViolations) && m.scopeViolations.length > 0) {
+    chips.push(`<span class="chip danger">越界 ${m.scopeViolations.length}</span>`);
+  }
+  return chips.join("");
+}
+
+function getMemberUsageTokens(m) {
+  const u = m?.usage;
+  if (!u) return 0;
+  return Number(u.totalTokens || ((u.inputTokens || 0) + (u.outputTokens || 0)) || 0);
+}
+
+function parseMentionsFromPost(post) {
+  const out = [];
+  const seen = new Set();
+  const add = (tok) => {
+    if (!tok || seen.has(tok) || tok === `@${post.agent}`) return;
+    seen.add(tok);
+    out.push(tok);
+  };
+  const m = post?.mentions;
+  if (m && typeof m === "object") {
+    for (const mem of m.members || []) add(`@${mem}`);
+    for (const ch of m.channels || []) add(`@#${ch}`);
+    if (m.all) add("@all");
+  }
+  if (out.length === 0 && typeof post?.text === "string") {
+    const re = /(?<![A-Za-z0-9_.-])@(#?)([a-z0-9][a-z0-9_-]{0,31})(?![A-Za-z0-9_-])/gi;
+    let match;
+    while ((match = re.exec(post.text)) !== null) {
+      add(match[1] === "#" ? `@#${match[2].toLowerCase()}` : `@${match[2].toLowerCase()}`);
+    }
+  }
+  return out;
+}
+
+function parseScreenshots(board) {
+  const items = [];
+  const re = /^\s*Screenshot:\s*([^|\n]+?)\s*\|\s*(.+?)\s*$/gm;
+  for (const post of board || []) {
+    const text = String(post.text || "");
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      const filePath = match[1].trim();
+      const caption = match[2].trim();
+      if (filePath) {
+        items.push({ kind: "screenshot", path: filePath, caption, author: post.agent, channel: post.channel || "main", seq: post.seq, ts: post.ts });
+      }
+    }
+  }
+  return items;
+}
+
+function getTimelineItems() {
+  // Only actual image screenshots belong in the Overview 进度 timeline card.
+  // Text/hash artifacts stay in the drawer's 「共享产物」 tab and inline Board pills.
+  const imgRe = /\.(png|jpe?g|webp|gif|svg)$/i;
+  const shots = parseScreenshots(getBoard()).filter((s) => imgRe.test(String(s.path || "").trim()));
+  shots.sort((a, b) => {
+    const ta = a.ts ? new Date(a.ts).getTime() : 0;
+    const tb = b.ts ? new Date(b.ts).getTime() : 0;
+    return ta - tb;
+  });
+  return shots;
+}
+
+function getThreadSummary(seq) {
+  const key = String(seq);
+  const direct = state.swarm?.threadSummaries?.[key];
+  if (direct && (direct.replyCount || 0) > 0) return direct;
+  const replies = getBoard().filter((p) => (p.rootSeq === seq || p.replyTo === seq) && p.seq !== seq);
+  if (replies.length === 0) return null;
+  const parts = new Set();
+  for (const r of replies) if (r.agent) parts.add(r.agent);
+  const last = replies[replies.length - 1];
+  return { rootSeq: seq, replyCount: replies.length, participants: [...parts], lastReplySeq: last.seq, lastReplyAt: last.ts };
+}
+
+function getWorkstreams() {
+  const plan = state.swarm?.plan || null;
+  const members = getMembers();
+  const workers = members.filter((m) => m.role !== "coordinator");
+  const isActive = (m) => ["working", "retrying"].includes(memberStateKey(m));
+  const isWaiting = (m) => ["queued", "error"].includes(memberStateKey(m));
+  const isDone = (m) => Boolean(m.killed || memberStateKey(m) === "done");
+  const groups = [];
+  const placed = new Set();
+
+  if (Array.isArray(plan?.threads) && plan.threads.length > 0) {
+    for (const th of plan.threads) {
+      const explicitNames = Array.isArray(th.members) ? th.members : Array.isArray(th.workers) ? th.workers : [];
+      const groupMembers = [];
+      const pushUnique = (m) => { if (m && !groupMembers.includes(m)) groupMembers.push(m); };
+      for (const n of explicitNames) pushUnique(findMember(typeof n === "string" ? n : n?.name));
+      for (const m of workers) {
+        if (th.id && m.group === th.id) pushUnique(m);
+      }
+      if (Array.isArray(th.tasks) && th.tasks.length > 0) {
+        for (const tk of th.tasks) {
+          const direct = findMember(tk);
+          if (direct && direct.role !== "coordinator") pushUnique(direct);
+          for (const m of workers) {
+            if (m.group === tk) pushUnique(m);
+          }
+          const taskDesc = String(plan?.tasks?.[tk] || "").toLowerCase();
+          if (taskDesc) {
+            for (const m of workers) {
+              if (taskDesc.includes(`@${m.name.toLowerCase()}`)) pushUnique(m);
+            }
+          }
+        }
+      }
+      for (const gm of groupMembers) placed.add(gm.name);
+      const taskCount = Array.isArray(th.tasks) && th.tasks.length > 0 ? th.tasks.length : groupMembers.length;
+      const doneMembers = groupMembers.filter(isDone).length;
+      const total = Math.max(groupMembers.length, 0);
+      groups.push({
+        id: th.id || th.title,
+        title: th.title || th.id || "工作流",
+        goal: th.goal || "",
+        members: groupMembers,
+        done: doneMembers,
+        total: total || taskCount,
+        hasActive: groupMembers.some(isActive),
+        hasWaiting: groupMembers.some(isWaiting),
+      });
+    }
+    const rest = workers.filter((m) => !placed.has(m.name));
+    if (rest.length > 0) {
+      groups.push({
+        id: "_other",
+        title: "其他",
+        goal: "",
+        members: rest,
+        done: rest.filter(isDone).length,
+        total: rest.length,
+        hasActive: rest.some(isActive),
+        hasWaiting: rest.some(isWaiting),
+      });
+    }
+    return groups;
+  }
+
+  // Native Antigravity parity: when no plan.json exists, all workers live in a single "其他" group
+  // (never grouped by communication channel #main/#<ch> or execution mode 纯执行).
+  if (workers.length === 0) return [];
+  return [{
+    id: "_other",
+    title: "其他",
+    goal: "",
+    members: workers,
+    done: workers.filter(isDone).length,
+    total: workers.length,
+    hasActive: workers.some(isActive),
+    hasWaiting: workers.some(isWaiting),
+  }];
+}
+
+/* ============================
+   Safe Markdown & Inline Tokens
+   ============================ */
+function renderInlineTokens(escapedHtml) {
+  const codes = [];
+  let s = escapedHtml.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codes.push(`<code>${code}</code>`) - 1;
+    return `\u0000C${idx}\u0000`;
+  });
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  s = s.replace(/artifact:\/\/([A-Za-z0-9._:-]*[A-Za-z0-9_-])/g, (_, id) =>
+    `<button type="button" class="tok-artifact" data-open-artifact="${esc(id)}" title="预览产物 ${esc(id)}">📎 ${esc(id)}</button>`
+  );
+  s = s.replace(/\[done\]/gi, '<span class="tok-done">done</span>');
+  s = s.replace(/\[blocked\]/gi, '<span class="tok-blocked">blocked</span>');
+  s = s.replace(/(^|[\s(,:：，。])(@[a-zA-Z0-9][a-zA-Z0-9_-]*)/g, '$1<span class="tok-mention">$2</span>');
+  s = s.replace(/(^|[\s(,:：，。])(#([a-zA-Z][a-zA-Z0-9_-]*))/g, '$1<span class="tok-channel">$2</span>');
+  s = s.replace(/\u0000C(\d+)\u0000/g, (_, i) => codes[Number(i)] || "");
+  return s;
+}
+
+function renderMarkdown(rawText, { richBoard = false } = {}) {
+  const text = String(rawText ?? "").replace(/\r\n/g, "\n");
+  if (!text.trim()) return "";
+  const blocks = [];
+  const lines = text.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```([^\s`]*)\s*$/.test(line)) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      blocks.push(`<pre><code>${esc(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+    if (!line.trim()) { i++; continue; }
+    if (/^\s*---+\s*$/.test(line)) { blocks.push("<hr />"); i++; continue; }
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h && !richBoard) {
+      blocks.push(`<h${h[1].length}>${renderInlineTokens(esc(h[2]))}</h${h[1].length}>`);
+      i++;
+      continue;
+    }
+    if (line.trimStart().startsWith(">")) {
+      const qLines = [];
+      while (i < lines.length && lines[i].trimStart().startsWith(">")) {
+        qLines.push(renderInlineTokens(esc(lines[i].trimStart().replace(/^>\s?/, ""))));
+        i++;
+      }
+      blocks.push(`<blockquote>${qLines.join("<br />")}</blockquote>`);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineTokens(esc(lines[i].replace(/^\s*[-*]\s+/, "")))}</li>`);
+        i++;
+      }
+      blocks.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineTokens(esc(lines[i].replace(/^\s*\d+\.\s+/, "")))}</li>`);
+        i++;
+      }
+      blocks.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+    const pLines = [];
+    while (
+      i < lines.length && lines[i].trim() &&
+      !/^\s*```/.test(lines[i]) && !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) && !/^\s*---+\s*$/.test(lines[i]) &&
+      !(richBoard ? false : /^#{1,4}\s+/.test(lines[i])) &&
+      !lines[i].trimStart().startsWith(">")
+    ) {
+      pLines.push(renderInlineTokens(esc(lines[i])));
+      i++;
+    }
+    blocks.push(`<p>${pLines.join("<br />")}</p>`);
+  }
+  return `<div class="md">${blocks.join("")}</div>`;
+}
+
+function renderDiff(raw) {
+  return String(raw ?? "").split("\n").map((line) => {
+    const e = esc(line);
+    if (line.startsWith("+++") || line.startsWith("---")) return `<span>${e}</span>`;
+    if (line.startsWith("@@")) return `<span class="diff-hunk">${e}</span>`;
+    if (line.startsWith("+")) return `<span class="diff-add">${e}</span>`;
+    if (line.startsWith("-")) return `<span class="diff-del">${e}</span>`;
+    return e;
+  }).join("\n");
+}
+
+/* ============================
+   MCP App Communication
+   ============================ */
+function parseToolResult(res) {
+  if (res?.isError) {
+    const msg = res?.content?.find((c) => c.type === "text")?.text || "操作失败";
+    throw new Error(msg);
+  }
+  if (res?.structuredContent != null) return res.structuredContent;
+  const txt = res?.content?.find((c) => c.type === "text")?.text;
+  if (txt) {
+    try { return JSON.parse(txt); } catch { return { text: txt }; }
+  }
+  return null;
+}
+
+async function callTool(name, args = {}) {
+  if (!app || !state.connected || !state.canCallServer) throw new Error("未连接到 MCP 服务");
+  return parseToolResult(await app.callServerTool({ name, arguments: args }));
+}
+
+function applyHostContext(ctx) {
+  if (!ctx || typeof ctx !== "object") return;
+  if (ctx.theme === "dark" || ctx.theme === "light") {
+    state.hostTheme = ctx.theme;
+    document.documentElement.dataset.theme = ctx.theme;
+    try { applyDocumentTheme?.(ctx.theme); } catch {}
+  }
+  if (ctx.styles?.variables) {
+    try { applyHostStyleVariables?.(ctx.styles.variables); } catch {}
+  }
+  if (ctx.styles?.css?.fonts) {
+    try { applyHostFonts?.(ctx.styles.css.fonts); } catch {}
+  }
+}
+
+function extractCapNumber(d) {
+  if (!d || typeof d !== "object") return 4;
+  if (typeof d.maxConcurrent === "number" && Number.isFinite(d.maxConcurrent)) return d.maxConcurrent;
+  if (typeof d.maxConcurrentConfig?.maxConcurrent === "number" && Number.isFinite(d.maxConcurrentConfig.maxConcurrent)) {
+    return d.maxConcurrentConfig.maxConcurrent;
+  }
+  return 4;
+}
+
+function currentSwarmId() {
+  return state.swarm?.meta?.swarmId || state.swarm?.meta?.id || state.data?.selectedSwarmId || null;
+}
+
+function ingestState(data) {
+  if (!data || typeof data !== "object") return;
+  const prevSwarmId = currentSwarmId();
+  state.data = data;
+  if (data.contextId) state.contextId = data.contextId;
+  else if (data.selectionSource === "unbound" && !state.explicitSwarmId) state.contextId = null;
+  if (data.selectionSource === "explicit" && data.selectedSwarmId && !state.explicitSwarmId) {
+    state.explicitSwarmId = data.selectedSwarmId;
+  }
+  state.swarm = data.currentSwarm || null;
+  state.error = null;
+  const nextSwarmId = currentSwarmId();
+
+  if (prevSwarmId !== nextSwarmId) {
+    state.timelineIdx = null;
+    state.pbCursor = null;
+    stopPlayback();
+    state.expandedMsgs.clear();
+    state.expandedWorkstreams.clear();
+    state.openThreadRoot = null;
+    state.threadData = null;
+    state.threadError = null;
+    state.selectedWorker = null;
+    state.inspectorOpen = false;
+    state.workerDetail = null;
+    state.workerError = null;
+  }
+
+  const channels = getChannels();
+  if (state.selectedChannel !== "all" && !channels.some((c) => c.name === state.selectedChannel)) {
+    state.selectedChannel = "all";
+  }
+  if (!channels.some((c) => c.name === state.composerChannel)) {
+    state.composerChannel = channels[0]?.name || "main";
+  }
+
+  const members = getMembers();
+  if (state.selectedWorker && !members.some((m) => m.name === state.selectedWorker)) {
+    state.selectedWorker = null;
+    state.inspectorOpen = false;
+    state.workerDetail = null;
+  }
+
+  if (!state.capEditing) state.capDraft = extractCapNumber(data);
+
+  if (state.openThreadRoot != null) {
+    const exists = getBoard().some((p) => p.seq === state.openThreadRoot);
+    if (!exists && state.threadData?.swarmId && state.threadData.swarmId !== nextSwarmId) closeThread();
+  }
+}
+
+async function refreshState({ silent = false } = {}) {
+  if (!app || !state.connected || !state.canCallServer) return;
+  const reqSeq = ++seqs.state;
+  if (!silent) state.refreshing = true;
+  try {
+    const args = {};
+    if (state.contextId) args.contextId = state.contextId;
+    if (state.explicitSwarmId) args.swarmId = state.explicitSwarmId;
+    const data = await callTool("app_get_state", args);
+    if (reqSeq !== seqs.state) return;
+    ingestState(data);
+    render();
+    if (state.view === "members" && state.inspectorOpen && state.selectedWorker) {
+      void loadWorkerDetail({ silent: true, includeGit: state.workerTab === "git" });
+    }
+    if (state.view === "board" && state.openThreadRoot != null) {
+      void loadThread(state.openThreadRoot, { silent: true });
+    }
+  } catch (err) {
+    if (reqSeq !== seqs.state) return;
+    state.error = err instanceof Error ? err.message : String(err);
+    if (!silent) showToast(state.error, true);
+    render();
+  } finally {
+    if (reqSeq === seqs.state) state.refreshing = false;
+    schedulePoll();
+  }
+}
+
+function schedulePoll() {
+  clearTimeout(timers.poll);
+  if (!state.autoRefresh || document.hidden || !state.connected || !state.canCallServer) return;
+  if (state.data?.selectionSource === "unbound" && !state.explicitSwarmId && !state.contextId && !state.drawerOpen) return;
+  const delay = state.swarm ? POLL_MS : 4500;
+  timers.poll = setTimeout(() => void refreshState({ silent: true }), delay);
+}
+
+async function loadWorkerDetail({ silent = false, includeGit = false } = {}) {
+  const swarmId = currentSwarmId();
+  const name = state.selectedWorker;
+  if (!swarmId || !name) return;
+  const reqSeq = ++seqs.worker;
+  if (!silent) {
+    state.workerLoading = true;
+    state.workerError = null;
+    renderWorkerInspectorBody();
+  }
+  try {
+    const detail = await callTool("app_read_worker", { swarmId, name, includeGit: Boolean(includeGit || state.workerTab === "git") });
+    if (reqSeq !== seqs.worker) return;
+    state.workerDetail = detail;
+    state.workerError = null;
+  } catch (err) {
+    if (reqSeq !== seqs.worker) return;
+    state.workerError = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (reqSeq === seqs.worker) {
+      state.workerLoading = false;
+      if (state.view === "members" && state.inspectorOpen) {
+        renderWorkerInspectorHeader();
+        renderWorkerInspectorBody();
+      }
+    }
+  }
+}
+
+async function loadThread(rootSeq, { silent = false } = {}) {
+  const swarmId = currentSwarmId();
+  if (!swarmId || rootSeq == null) return;
+  const reqSeq = ++seqs.thread;
+  if (!silent) {
+    state.threadLoading = true;
+    state.threadError = null;
+    renderThreadDrawer();
+  }
+  try {
+    const data = await callTool("app_read_thread", { swarmId, rootSeq: Number(rootSeq) });
+    if (reqSeq !== seqs.thread || state.openThreadRoot !== Number(rootSeq)) return;
+    state.threadData = data;
+    state.threadError = null;
+  } catch (err) {
+    if (reqSeq !== seqs.thread) return;
+    state.threadError = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (reqSeq === seqs.thread) {
+      state.threadLoading = false;
+      if (state.openThreadRoot === Number(rootSeq)) renderThreadDrawer();
+    }
+  }
+}
+
+async function openArtifactPreview(id) {
+  const swarmId = currentSwarmId();
+  if (!swarmId || !id) return;
+  const reqSeq = ++seqs.artifact;
+  state.artifactModal = { open: true, id, loading: true, error: null, data: null, mode: "md" };
+  renderArtifactModal();
+  try {
+    const data = await callTool("app_read_artifact", { swarmId, id });
+    if (reqSeq !== seqs.artifact || !state.artifactModal.open) return;
+    const isMd = /markdown|\.md$/i.test(data?.mimeType || "") || /markdown|\.md$/i.test(data?.title || "") || /^#{1,3}\s|\n[-*]\s|```/m.test(data?.content || "");
+    state.artifactModal = { open: true, id, loading: false, error: null, data, mode: isMd ? "md" : "raw" };
+  } catch (err) {
+    if (reqSeq !== seqs.artifact) return;
+    state.artifactModal = { open: true, id, loading: false, error: err instanceof Error ? err.message : String(err), data: null, mode: "raw" };
+  }
+  renderArtifactModal();
+}
+
+function closeArtifactModal() {
+  state.artifactModal.open = false;
+  $("artifact-modal")?.classList.add("hidden");
+}
+
+async function loadRules({ silent = false } = {}) {
+  const reqSeq = ++seqs.rules;
+  if (!silent) state.rules.loading = true;
+  state.rules.error = null;
+  updateRulesUi();
+  try {
+    const res = await callTool("app_get_rules", {});
+    if (reqSeq !== seqs.rules) return;
+    const content = String(res?.content ?? res?.body ?? res?.text ?? "");
+    state.rules.loaded = true;
+    state.rules.path = res?.path || res?.file || "rules/AGENTS.local.md";
+    state.rules.savedContent = content;
+    if (!state.rules.dirty) {
+      state.rules.content = content;
+      const ed = $("rules-editor");
+      if (ed && document.activeElement !== ed) ed.value = content;
+    }
+    state.rules.status = res?.exists === false ? "尚未创建自定义规则" : "";
+  } catch (err) {
+    if (reqSeq !== seqs.rules) return;
+    state.rules.error = err instanceof Error ? err.message : String(err);
+    state.rules.status = `加载失败：${state.rules.error}`;
+  } finally {
+    if (reqSeq === seqs.rules) { state.rules.loading = false; updateRulesUi(); }
+  }
+}
+
+async function saveRules() {
+  if (state.rules.saving) return;
+  const ed = $("rules-editor");
+  const content = ed ? ed.value : state.rules.content;
+  state.rules.saving = true;
+  state.rules.status = "保存中...";
+  updateRulesUi();
+  try {
+    await callTool("app_save_rules", { content });
+    state.rules.content = content;
+    state.rules.savedContent = content;
+    state.rules.dirty = false;
+    state.rules.status = `已保存 · ${fmtTime(Date.now())}`;
+    showToast("规则已保存");
+  } catch (err) {
+    state.rules.status = `保存失败：${err instanceof Error ? err.message : String(err)}`;
+    showToast(state.rules.status, true);
+  } finally {
+    state.rules.saving = false;
+    updateRulesUi();
+  }
+}
+
+async function resetRules() {
+  if (!isConfirmed("resetRules", "rules")) {
+    setConfirm("resetRules", "rules");
+    updateRulesUi();
+    return;
+  }
+  clearConfirm();
+  state.rules.saving = true;
+  updateRulesUi();
+  try {
+    await callTool("app_save_rules", { action: "reset" });
+    state.rules.dirty = false;
+    state.rules.content = "";
+    state.rules.savedContent = "";
+    const ed = $("rules-editor");
+    if (ed) ed.value = "";
+    state.rules.status = "已重置为空";
+    showToast("已重置自定义规则");
+    void loadRules({ silent: true });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    state.rules.saving = false;
+    updateRulesUi();
+  }
+}
+
+/* ============================
+   Actions
+   ============================ */
+function setView(view) {
+  state.view = view;
+  if (view !== "graph") stopPlayback();
+  render();
+  if (view === "members" && state.inspectorOpen && state.selectedWorker) {
+    void loadWorkerDetail({ silent: Boolean(state.workerDetail), includeGit: state.workerTab === "git" });
+  }
+  if (view === "board" && state.openThreadRoot != null) {
+    void loadThread(state.openThreadRoot, { silent: Boolean(state.threadData) });
+  }
+}
+
+function openWorker(name, tab = null) {
+  if (!name) return;
+  const changed = state.selectedWorker !== name;
+  state.selectedWorker = name;
+  state.inspectorOpen = true;
+  if (tab) state.workerTab = tab;
+  if (changed) {
+    state.workerDetail = null;
+    state.workerError = null;
+  }
+  state.view = "members";
+  stopPlayback();
+  syncWorkerComposerInput();
+  render();
+  void loadWorkerDetail({ silent: false, includeGit: state.workerTab === "git" });
+}
+
+function closeInspector() {
+  state.inspectorOpen = false;
+  renderMembers();
+  renderWorkerInspectorHeader();
+}
+
+function openThread(rootSeq, { focusReply = false } = {}) {
+  const seq = Number(rootSeq);
+  if (!Number.isFinite(seq)) return;
+  const changed = state.openThreadRoot !== seq;
+  state.openThreadRoot = seq;
+  if (changed) { state.threadData = null; state.threadError = null; }
+  syncThreadComposerInput();
+  renderBoardFeed();
+  renderThreadDrawer();
+  void loadThread(seq, { silent: false });
+  if (focusReply) setTimeout(() => $("thread-composer-input")?.focus(), 40);
+}
+
+function closeThread() {
+  state.openThreadRoot = null;
+  state.threadData = null;
+  state.threadError = null;
+  renderBoardFeed();
+  renderThreadDrawer();
+}
+
+function selectChannel(chName) {
+  if (!chName) return;
+  state.selectedChannel = chName;
+  if (chName !== "all") state.composerChannel = chName;
+  syncBoardComposerInput();
+  renderBoardControls();
+  renderBoardFeed();
+}
+
+function openDrawer(tab = null) {
+  state.drawerOpen = true;
+  if (tab) state.drawerTab = tab;
+  renderDrawer();
+  if (state.data?.selectionSource === "unbound" || state.data?.selectionSource === "context_unbound") {
+    void refreshState({ silent: true });
+  }
+  if (state.drawerTab === "rules" && !state.rules.loaded) void loadRules({ silent: false });
+}
+
+function closeDrawer() {
+  state.drawerOpen = false;
+  clearConfirm();
+  renderDrawer();
+}
+
+async function createChannel() {
+  const swarmId = currentSwarmId();
+  if (!swarmId) return;
+  const nameEl = $("input-ch-name");
+  const topicEl = $("input-ch-topic");
+  const rawName = (nameEl?.value || "").trim().replace(/^#+/, "");
+  const topic = (topicEl?.value || "").trim();
+  if (!rawName) return showToast("请输入频道名", true);
+  try {
+    await callTool("app_create_channel", { swarmId, channel: rawName, topic });
+    if (nameEl) nameEl.value = "";
+    if (topicEl) topicEl.value = "";
+    state.createChOpen = false;
+    state.selectedChannel = rawName;
+    state.composerChannel = rawName;
+    syncBoardComposerInput();
+    showToast(`已创建 #${rawName}`);
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function sendBoardMessage() {
+  const swarmId = currentSwarmId();
+  if (!swarmId) return;
+  const input = $("board-composer-input");
+  const text = (input?.value || "").trim();
+  if (!text) return;
+  const channel = state.composerChannel || "main";
+  const silent = Boolean(state.channelSilent.get(channel));
+  const btn = $("board-send-btn");
+  if (btn) btn.disabled = true;
+  try {
+    await callTool("app_post_message", { swarmId, channel, replyTo: null, silent, text });
+    state.channelDrafts.set(channel, "");
+    if (input) { input.value = ""; autoResizeTextarea(input); }
+    await refreshState({ silent: true });
+    const feed = $("board-feed");
+    if (feed) { feed.scrollTop = feed.scrollHeight; state.boardAtBottom = true; updateJumpLatestBtn(); }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function sendThreadReply() {
+  const swarmId = currentSwarmId();
+  const rootSeq = state.openThreadRoot;
+  if (!swarmId || rootSeq == null) return;
+  const input = $("thread-composer-input");
+  const text = (input?.value || "").trim();
+  if (!text) return;
+  const ch = state.threadData?.channel || state.composerChannel || "main";
+  const silent = Boolean(state.threadSilent.get(rootSeq));
+  const btn = $("thread-send-btn");
+  if (btn) btn.disabled = true;
+  try {
+    await callTool("app_post_message", { swarmId, channel: ch, replyTo: rootSeq, silent, text });
+    state.threadDrafts.set(rootSeq, "");
+    if (input) { input.value = ""; autoResizeTextarea(input); }
+    await loadThread(rootSeq, { silent: true });
+    void refreshState({ silent: true });
+    const tb = $("thread-body");
+    if (tb) tb.scrollTop = tb.scrollHeight;
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function sendWorkerFollowup() {
+  const swarmId = currentSwarmId();
+  const name = state.selectedWorker;
+  const m = findMember(name);
+  if (!swarmId || !name || !m || m.killed || m.pure || m.role === "coordinator") return;
+  const input = $("worker-composer-input");
+  const raw = (input?.value || "").trim();
+  if (!raw) return;
+  const text = raw.startsWith(`@${name}`) ? raw : `@${name} ${raw}`;
+  const btn = $("worker-send-btn");
+  if (btn) btn.disabled = true;
+  try {
+    await callTool("app_post_message", { swarmId, channel: "main", replyTo: null, silent: false, text });
+    state.workerDrafts.set(name, "");
+    if (input) { input.value = ""; autoResizeTextarea(input); }
+    showToast(`已发送给 @${name}`);
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function workerAction(action, name, extra = {}) {
+  const swarmId = currentSwarmId();
+  if (!swarmId || !name) return;
+  if (action === "kill" && !isConfirmed("kill", name)) {
+    setConfirm("kill", name);
+    renderWorkerInspectorHeader();
+    return;
+  }
+  clearConfirm();
+  state.busyAction = true;
+  try {
+    await callTool("app_worker_action", { swarmId, action, name, ...extra });
+    if (action === "interrupt") showToast(`已请求中断 @${name}`);
+    else if (action === "kill") showToast(`已终止 @${name}`);
+    else if (action === "model") showToast(`已切换 @${name} 模型配置`);
+    await refreshState({ silent: true });
+    if (state.selectedWorker === name && state.inspectorOpen) void loadWorkerDetail({ silent: true });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    state.busyAction = false;
+    renderWorkerInspectorHeader();
+  }
+}
+
+async function cleanupInactiveSwarms() {
+  const activeId = currentSwarmId();
+  const swarms = Array.isArray(state.data?.swarms) ? state.data.swarms : [];
+  const targets = swarms.filter((sw) => {
+    const sid = sw.id || sw.swarmId;
+    return sid && sid !== activeId && (sw.workingCount || 0) === 0;
+  });
+  if (targets.length === 0) return;
+  if (!isConfirmed("cleanupHistory", "all")) {
+    setConfirm("cleanupHistory", "all");
+    renderDrawerSwarmPane(true);
+    return;
+  }
+  clearConfirm();
+  try {
+    let removed = 0;
+    for (const sw of targets) {
+      const sid = sw.id || sw.swarmId;
+      await callTool("app_delete_swarm", { swarmId: sid });
+      removed++;
+    }
+    showToast(`已清理 ${removed} 个历史缓存`);
+    await refreshState({ silent: false });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+async function saveConcurrency(reset = false) {
+  if (state.capBusy) return;
+  const val = Math.max(1, Math.min(64, Math.round(Number(state.capDraft) || 1)));
+  state.capBusy = true;
+  try {
+    await callTool("app_set_concurrency", reset ? { reset: true } : { maxConcurrent: val });
+    state.capEditing = false;
+    showToast(reset ? "已恢复默认并发上限" : `并发上限已设为 ${val}`);
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    state.capBusy = false;
+  }
+}
+
+async function changeTier(tier) {
+  try {
+    await callTool("app_set_tier", { tier });
+    showToast(`配额档位已切换为 ${tier}`);
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+/* ============================
+   Playback Controls (关系图)
+   ============================ */
+let pbScrubbing = false;
+
+function stopPlayback({ updateUi = true } = {}) {
+  state.pbPlaying = false;
+  clearTimeout(timers.playback);
+  timers.playback = null;
+  if (updateUi) updatePlaybackControls();
+}
+
+function stepPlaybackDelay(fromIdx, toIdx, posts) {
+  const speed = Math.max(0.25, Number(state.pbSpeed) || 1);
+  if (state.pbPacing === "real" && posts[fromIdx]?.ts && posts[toIdx]?.ts) {
+    const dt = Math.max(0, new Date(posts[toIdx].ts).getTime() - new Date(posts[fromIdx].ts).getTime());
+    const clamped = Math.max(320, Math.min(2600, dt / 12));
+    return Math.round(clamped / speed);
+  }
+  return Math.round(1050 / speed);
+}
+
+function tickPlayback() {
+  if (!state.pbPlaying || state.view !== "graph") return stopPlayback();
+  const posts = getBoard();
+  if (posts.length === 0) return stopPlayback();
+  const cur = state.pbCursor == null ? 0 : state.pbCursor;
+  const next = cur + 1;
+  if (next >= posts.length) {
+    state.pbCursor = null; // return to live head when done
+    stopPlayback({ updateUi: false });
+    renderGraph();
+    return;
+  }
+  state.pbCursor = next;
+  renderGraph();
+  timers.playback = setTimeout(tickPlayback, stepPlaybackDelay(cur, next, posts));
+}
+
+function togglePlayback() {
+  const posts = getBoard();
+  if (posts.length === 0) return;
+  if (state.pbPlaying) {
+    stopPlayback();
+    return;
+  }
+  if (state.pbCursor == null || state.pbCursor >= posts.length - 1) {
+    state.pbCursor = 0;
+  }
+  state.pbPlaying = true;
+  renderGraph();
+  timers.playback = setTimeout(tickPlayback, stepPlaybackDelay(state.pbCursor, Math.min(posts.length - 1, state.pbCursor + 1), posts));
+}
+
+function updatePlaybackControls() {
+  const posts = getBoard();
+  const total = posts.length;
+  const range = $("pb-range");
+  const curIdx = total === 0 ? 0 : (state.pbCursor == null ? total - 1 : Math.max(0, Math.min(total - 1, state.pbCursor)));
+  const pct = total <= 1 ? 100 : (curIdx / (total - 1)) * 100;
+  if (range) {
+    range.style.setProperty("--pb-pct", `${pct.toFixed(2)}%`);
+    if (!pbScrubbing) {
+      range.min = "0";
+      range.max = String(Math.max(0, total - 1));
+      range.value = String(curIdx);
+      range.disabled = total === 0;
+    }
+  }
+  const pbStart = $("pb-start");
+  const pbPrev = $("pb-prev");
+  const pbPlay = $("pb-play");
+  const pbNext = $("pb-next");
+  if (pbStart) pbStart.disabled = total === 0 || curIdx <= 0;
+  if (pbPrev) pbPrev.disabled = total === 0 || curIdx <= 0;
+  if (pbPlay) pbPlay.disabled = total === 0;
+  if (pbNext) pbNext.disabled = total === 0 || state.pbCursor == null || curIdx >= total - 1;
+  const icon = $("pb-play-icon");
+  if (icon) {
+    icon.innerHTML = state.pbPlaying
+      ? '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>'
+      : '<polygon points="7,5 19,12 7,19"/>';
+  }
+  const liveBtn = $("pb-live");
+  const liveLbl = $("pb-live-label");
+  const isLive = state.pbCursor == null;
+  if (liveBtn) liveBtn.classList.toggle("replay", !isLive);
+  if (liveLbl) liveLbl.textContent = isLive ? "实时" : `#${posts[curIdx]?.seq ?? curIdx + 1}`;
+  document.querySelectorAll("[data-gmode]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.gmode === state.graphMode);
+  });
+
+  // Switch between 1-row Hive bar and 2-row Mentions bar (matching Screenshot 5)
+  const isMentions = state.graphMode === "mentions";
+  $("toggle-hide-inactive")?.classList.toggle("hidden", !isMentions);
+  $("toggle-hide-inactive")?.setAttribute("aria-checked", String(Boolean(state.mentionsHideInactive)));
+  $("graph-mentions-subrow")?.classList.toggle("hidden", !isMentions);
+  $("toggle-expand-all")?.setAttribute("aria-checked", String(Boolean(state.mentionsExpandAll)));
+  $("legend-hive")?.classList.toggle("hidden", isMentions);
+  $("legend-mentions")?.classList.toggle("hidden", !isMentions);
+
+  const optsEl = $("graph-mentions-opts");
+  const targetHost = isMentions ? $("graph-mentions-subrow") : $("graph-hive-opts");
+  if (optsEl && targetHost && optsEl.parentElement !== targetHost) {
+    const exportBtn = $("btn-export-svg");
+    if (isMentions && exportBtn) targetHost.insertBefore(optsEl, exportBtn);
+    else targetHost.appendChild(optsEl);
+  }
+}
+
+/* ============================
+   Models Normalization
+   ============================ */
+function getModelsForEngine(engine) {
+  const e = normalizeEngine(engine);
+  const raw = state.data?.models?.[e];
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    if (typeof item === "string") {
+      return { id: item, label: item, efforts: e === "codex" ? ["low", "medium", "high"] : ["low", "medium", "high", "max"] };
+    }
+    const id = item.id || item.model || item.name || "";
+    const label = item.displayName || item.label || item.title || id;
+    const rawEff = item.supportedReasoningEfforts || item.supportedEfforts || item.efforts;
+    let efforts = Array.isArray(rawEff) && rawEff.length > 0
+      ? rawEff.map((x) => (typeof x === "string" ? x : (x?.reasoningEffort || x?.id || x?.value || ""))).filter(Boolean)
+      : (e === "codex" ? ["low", "medium", "high"] : ["low", "medium", "high", "max"]);
+    return { id, label, efforts, defaultEffort: item.defaultReasoningEffort || item.defaultEffort || efforts[0] || "medium" };
+  }).filter((m) => m.id);
+}
+
+/* ============================
+   Header
+   ============================ */
+function hasGlobalAlert() {
+  if (!state.swarm) return state.data?.selectionError ? "danger" : null;
+  if (state.data?.selectionError) return "danger";
+  if (state.swarm?.stallState?.stalled) return "warning";
+  if (Array.isArray(state.data?.recentAlerts) && state.data.recentAlerts.length > 0) return "warning";
+  if (getMembers().some((m) => m.lastError && !m.killed)) return "danger";
+  return null;
+}
+
+function renderHeader() {
+  const hasSwarm = Boolean(state.swarm);
+  if (!hasSwarm && state.view !== "overview") state.view = "overview";
+
+  const title = state.swarm?.meta?.title || state.swarm?.plan?.goal?.title || "Swarm²";
+  const hdrTitle = $("hdr-title");
+  if (hdrTitle) {
+    hdrTitle.textContent = title;
+    hdrTitle.title = state.swarm?.meta?.cwd || title;
+  }
+
+  document.querySelector(".native-header")?.classList.toggle("unbound", !hasSwarm);
+  document.querySelector(".tab-bar")?.classList.toggle("hidden", !hasSwarm);
+
+  document.querySelectorAll(".nav-tab[data-view]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === state.view);
+  });
+
+  const totalPosts = state.swarm?.totalBoardPosts ?? getBoard().length;
+  const cntBoard = $("cnt-board");
+  if (cntBoard) {
+    cntBoard.textContent = totalPosts > 0 ? String(totalPosts) : "";
+    cntBoard.classList.toggle("hidden", totalPosts <= 0);
+  }
+
+  const activeMembers = getMembers().filter((m) => !m.killed).length;
+  const cntMembers = $("cnt-members");
+  if (cntMembers) {
+    cntMembers.textContent = activeMembers > 0 ? String(activeMembers) : "";
+    cntMembers.classList.toggle("hidden", activeMembers <= 0);
+  }
+
+  const liveBtn = $("btn-live");
+  const liveLabel = $("live-label");
+  if (liveBtn) {
+    liveBtn.classList.toggle("hidden", !hasSwarm);
+    liveBtn.classList.toggle("paused", !state.autoRefresh);
+  }
+  if (liveLabel) liveLabel.textContent = state.autoRefresh ? "实时" : "已暂停";
+
+  const alertLvl = hasGlobalAlert();
+  const alertDot = $("hdr-alert-dot");
+  if (alertDot) {
+    alertDot.classList.toggle("hidden", !alertLvl);
+    alertDot.classList.toggle("danger", alertLvl === "danger");
+  }
+  $("btn-drawer")?.classList.toggle("active", state.drawerOpen);
+
+  $("view-overview")?.classList.toggle("hidden", state.view !== "overview");
+  $("view-board")?.classList.toggle("hidden", state.view !== "board");
+  $("view-members")?.classList.toggle("hidden", state.view !== "members");
+  $("view-graph")?.classList.toggle("hidden", state.view !== "graph");
+}
+
+/* ============================
+   TAB 1: 概览 (1:1 Screenshot 1)
+   ============================ */
+function renderOverview() {
+  const el = $("overview-content");
+  if (!el) return;
+  const scroller = $("view-overview");
+  const prevTop = scroller?.scrollTop || 0;
+
+  if (!state.swarm) {
+    const msg = state.data?.selectionError
+      ? esc(state.data.selectionError)
+      : state.connected
+        ? "当前对话尚未启动蜂群"
+        : (state.error ? esc(state.error) : "正在连接 Swarm²...");
+    const hint = state.connected && !state.data?.selectionError
+      ? `<div class="empty-sub" style="margin-top:6px;opacity:.75;">在当前对话启动 Swarm² 后会自动显示在这里。</div>`
+      : "";
+    setHtml(el, `
+      <div class="empty-state">
+        <div class="empty-title">${state.connected ? "Swarm²" : "连接中"}</div>
+        <div class="empty-sub">${msg}</div>
+        ${hint}
+      </div>`);
+    return;
+  }
+
+  const meta = state.swarm.meta || {};
+  const plan = state.swarm.plan || null;
+  const members = getMembers();
+  const workers = members.filter((m) => m.role !== "coordinator");
+  const doneWorkers = workers.filter((m) => m.killed || memberStateKey(m) === "done").length;
+  const totalWorkers = workers.length;
+  const runningWorkers = workers.filter((m) => {
+    const k = memberStateKey(m);
+    return !m.killed && (k === "working" || k === "retrying");
+  });
+  const liveWorkers = workers.filter((m) => !m.killed);
+  const workstreams = getWorkstreams();
+  const activeWsCount = workstreams.filter((ws) => ws.hasActive).length;
+
+  const goalTitle = plan?.goal?.title || meta.title || "Swarm²";
+  const goalLine = plan?.goal?.line || meta.cwd || "";
+
+  // Card 1: 目标
+  const goalCard = `
+    <section class="ov-card goal-card">
+      <div class="goal-label">目标</div>
+      <h1 class="goal-heading">${esc(goalTitle)}</h1>
+      ${goalLine ? `<p class="goal-sub" title="${esc(meta.cwd || "")}">${esc(goalLine)}</p>` : ""}
+    </section>`;
+
+  // Card 2: 运行中 N (shown whenever any worker is actively working/retrying)
+  const spinnerSvg = `<svg class="ov-spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3a9 9 0 1 1-9 9"/></svg>`;
+  const runningCard = runningWorkers.length > 0 ? `
+    <section class="running-card">
+      <div class="running-head">
+        <span class="running-halo-dot" aria-hidden="true"></span>
+        <span>运行中</span>
+        <span class="running-count">${runningWorkers.length}</span>
+      </div>
+      ${runningWorkers.map((m) => {
+        const planTask = typeof plan?.tasks?.[m.name] === "string" ? plan.tasks[m.name].trim() : "";
+        const cleanAct = stripMarkdownPreview(m.lastActivity || "");
+        const primaryTitle = planTask || cleanAct || (m.group ? `${m.group} 任务执行中` : `@${m.name} 执行中`);
+        const subText = (planTask && cleanAct && cleanAct !== planTask)
+          ? cleanAct
+          : (() => {
+              const subParts = [engineLabel(m.engine)];
+              if (Array.isArray(m.ownedPaths) && m.ownedPaths.length > 0) subParts.push(m.ownedPaths.slice(0, 2).map(shortPath).join(", "));
+              else if (m.resolvedModel || m.model) subParts.push(m.resolvedModel || m.model);
+              if (m.last_post_seq) subParts.push(`最近发言 #${m.last_post_seq}`);
+              return subParts.join(" · ");
+            })();
+        return `
+          <button type="button" class="running-row" data-open-worker="${esc(m.name)}">
+            ${spinnerSvg}
+            <span class="running-row-main">
+              <span class="running-row-title">${esc(primaryTitle)}</span>
+              <span class="running-row-sub">${esc(subText)}</span>
+            </span>
+            <span class="running-bee-pill">
+              ${beeAvatarHtml(m.name, { size: "xs", role: m.role, working: true })}
+              <span class="pill-name">${esc(m.name)}</span>
+            </span>
+          </button>`;
+      }).join("")}
+    </section>` : "";
+
+  // Card 3: Collapsible X / Y 项任务已完成 Accordion with SVG progress ring
+  const allDone = totalWorkers > 0 && doneWorkers === totalWorkers;
+  const pct = totalWorkers > 0 ? Math.max(0, Math.min(100, (doneWorkers / totalWorkers) * 100)) : 0;
+  const progressIcon = allDone
+    ? `<span class="check-circle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>`
+    : `<svg class="progress-ring-svg" viewBox="0 0 20 20" aria-hidden="true">
+        <circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--bd-0)" stroke-width="2.2"/>
+        ${pct > 0 ? `<circle cx="10" cy="10" r="7.5" pathLength="100" fill="none" stroke="var(--sage)" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="${pct.toFixed(2)} 105" transform="rotate(-90 10 10)"/>` : ""}
+      </svg>`;
+  const progressTitle = totalWorkers > 0 ? `<strong>${doneWorkers} / ${totalWorkers}</strong> 项任务已完成` : "等待派发任务";
+  const rightStatus = allDone ? "全部完成" : activeWsCount > 0 ? `${activeWsCount} 个工作流进行中` : (totalWorkers > 0 ? "待命" : "");
+  const checklistHtml = state.progressOpen && workers.length > 0 ? `
+    <div class="progress-acc-body">
+      ${workers.map((m) => {
+        const k = memberStateKey(m);
+        const isWork = k === "working" || k === "retrying";
+        return `
+          <button type="button" class="ov-task-row" data-open-worker="${esc(m.name)}">
+            ${beeAvatarHtml(m.name, { size: "sm", role: m.role, statusBadge: memberBadge(m), working: isWork })}
+            <span class="ov-task-name ${m.killed ? "killed" : ""}">@${esc(m.name)}</span>
+            <span class="ov-task-meta">${engineTag(m.engine, m.role)}${getPermissionChips(m, { compact: true })}</span>
+            <span class="ov-task-state">${esc(k === "error" ? "异常" : memberStateLabel(m))}</span>
+          </button>`;
+      }).join("")}
+    </div>` : "";
+  const progressCard = `
+    <section class="ov-card">
+      <button type="button" class="progress-acc-head" data-toggle-progress>
+        <span class="progress-acc-left">
+          ${progressIcon}
+          <span class="progress-acc-title">${progressTitle}</span>
+        </span>
+        <span class="progress-acc-right">
+          ${rightStatus ? `<span class="progress-acc-status">${esc(rightStatus)}</span>` : ""}
+          <span class="chev-icon ${state.progressOpen ? "open" : ""}" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+          </span>
+        </span>
+      </button>
+      ${checklistHtml}
+    </section>`;
+
+  // Conditional Attention Strip (ONLY if errors, stalls, scopeViolations, or path-lock waits exist)
+  const attentions = [];
+  let hasDanger = false;
+  if (state.swarm.stallState?.stalled) {
+    attentions.push({ tag: "停滞", danger: false, text: state.swarm.stallState.summary || state.swarm.stallState.reason || "蜂群暂时无新进展", worker: null });
+  }
+  for (const m of workers.filter((x) => !x.killed)) {
+    if (m.lastError) {
+      hasDanger = true;
+      attentions.push({ tag: "异常", danger: true, text: `@${m.name}：${fmtError(m.lastError)}`, worker: m.name });
+    } else if (Array.isArray(m.scopeViolations) && m.scopeViolations.length > 0) {
+      hasDanger = true;
+      const ps = m.scopeViolations.map((v) => (typeof v === "string" ? v : v.path)).filter(Boolean).join(", ");
+      attentions.push({ tag: "越界", danger: true, text: `@${m.name} 超出 ownedPaths：${ps || `${m.scopeViolations.length} 处`}`, worker: m.name });
+    } else if (m.queueInfo?.reason === "path_lock_conflict") {
+      attentions.push({ tag: "等锁", danger: false, text: `@${m.name} 等待 @${m.queueInfo.blockingWorker || "其他成员"} 释放锁`, worker: m.name });
+    } else if (m.retrying) {
+      attentions.push({ tag: "重试", danger: false, text: `@${m.name} 重试中 #${m.retryCount || 1}`, worker: m.name });
+    }
+  }
+  const attHtml = attentions.length > 0 ? `
+    <div class="attention-strip ${hasDanger ? "danger" : ""}">
+      ${attentions.slice(0, 5).map((a) => a.worker ? `
+        <button type="button" class="att-row" data-open-worker="${esc(a.worker)}">
+          <span class="att-tag ${a.danger ? "danger" : ""}">${esc(a.tag)}</span>
+          <span class="att-text">${esc(a.text)}</span>
+        </button>` : `
+        <div class="att-row">
+          <span class="att-tag ${a.danger ? "danger" : ""}">${esc(a.tag)}</span>
+          <span class="att-text">${esc(a.text)}</span>
+        </div>`).join("")}
+    </div>` : "";
+
+  // Card 4: 进度 Timeline Preview Card (ONLY shown when actual image Screenshot: posts exist)
+  const tlItems = getTimelineItems();
+  let tlHtml = "";
+  if (tlItems.length > 0) {
+    const idx = state.timelineIdx == null ? tlItems.length - 1 : Math.max(0, Math.min(tlItems.length - 1, state.timelineIdx));
+    const curItem = tlItems[idx];
+    const isLatest = idx === tlItems.length - 1;
+    const badgeText = isLatest ? "当前" : `${idx + 1}/${tlItems.length}`;
+    const previewBody = state.timelineCompare
+      ? `作者：@${esc(curItem.author)} · #${esc(curItem.channel)}\n${esc(curItem.path)}`
+      : `${esc(curItem.caption)}\n\n${esc(curItem.path)}\n作者：@${esc(curItem.author)} · #${esc(curItem.channel)} #${esc(curItem.seq)}`;
+    tlHtml = `
+      <section class="ov-card timeline-card">
+        <div class="tl-head">
+          <div class="tl-head-left">
+            <span class="tl-title">进度</span>
+            <span class="tl-time">${esc(fmtWeekdayTime(curItem.ts || meta.updatedAt || meta.createdAt))}</span>
+          </div>
+          <button type="button" class="btn sm pill" data-tl-toggle-compare>${state.timelineCompare ? "返回预览" : "与当前对比"}</button>
+        </div>
+        <div class="tl-preview ${state.timelineCompare ? "compare-mode" : ""}" data-jump-post="${esc(curItem.seq)}" data-jump-ch="${esc(curItem.channel)}" role="button" tabindex="0">
+          <span class="tl-badge">${esc(badgeText)}</span>
+          <span class="tl-expand" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          </span>
+          <div class="tl-preview-body" style="white-space:pre-line;">${previewBody}</div>
+        </div>
+        <div class="tl-caption-row">
+          <div class="tl-caption">${esc(curItem.caption)}</div>
+          <div class="tl-sub">已完成 ${doneWorkers} / ${totalWorkers} 项任务</div>
+        </div>
+        ${tlItems.length > 1 ? `
+          <div class="tl-scrubber">
+            <div class="tl-track"></div>
+            <div class="tl-dots">
+              ${tlItems.map((it, i) => `<button type="button" class="tl-dot ${i === idx ? "active" : ""}" data-tl-idx="${i}" title="${esc(it.caption)}" aria-label="${esc(it.caption)}"></button>`).join("")}
+            </div>
+          </div>` : ""}
+      </section>`;
+  }
+
+  // Section 5: 工作流 (compact native cards with segmented bar & expandable members)
+  const pathLocks = Array.isArray(state.swarm.pathLocks) ? state.swarm.pathLocks : [];
+  const wsHtml = workstreams.length > 0 ? `
+    <div class="ov-section-head">
+      <h2 class="ov-section-title">工作流</h2>
+      ${pathLocks.length > 0 ? `<span class="ov-section-meta">${pathLocks.length} 个活动路径锁</span>` : ""}
+    </div>
+    ${workstreams.map((ws) => {
+      const wsComplete = ws.total > 0 && ws.done >= ws.total;
+      const wsWorkCount = ws.members.filter((m) => {
+        const k = memberStateKey(m);
+        return !m.killed && (k === "working" || k === "retrying");
+      }).length;
+      const donePct = ws.total > 0 ? Math.min(100, (ws.done / ws.total) * 100) : 0;
+      const workPct = ws.total > 0 ? Math.min(100 - donePct, (wsWorkCount / ws.total) * 100) : 0;
+      const stateTag = ws.hasActive ? "推进中" : (wsComplete ? "完成" : "待命");
+      const dotCls = ws.hasActive ? "active" : (wsComplete ? "done" : "");
+      const expanded = state.expandedWorkstreams.has(ws.id);
+      const activeMember = ws.members.find((m) => {
+        const k = memberStateKey(m);
+        return !m.killed && (k === "working" || k === "retrying") && m.lastActivity;
+      }) || ws.members.find((m) => {
+        const k = memberStateKey(m);
+        return !m.killed && (k === "working" || k === "retrying");
+      });
+      const currentLineText = activeMember ? stripMarkdownPreview(activeMember.lastActivity || `@${activeMember.name} 运行中`) : "";
+
+      return `
+        <section class="ov-card ws-card">
+          <button type="button" class="ws-head-btn" data-toggle-ws="${esc(ws.id)}">
+            <span class="ws-top-line">
+              <span class="ws-title-wrap">
+                <span class="ws-dot ${dotCls}" aria-hidden="true"></span>
+                <span class="ws-title">${esc(ws.title)}</span>
+                <span class="ws-state-tag">${esc(stateTag)}</span>
+              </span>
+              <span class="ws-right">
+                <span class="ws-seg-bar" aria-hidden="true">
+                  ${donePct > 0 ? `<span class="ws-seg-done" style="width:${donePct.toFixed(1)}%"></span>` : ""}
+                  ${workPct > 0 ? `<span class="ws-seg-work" style="width:${workPct.toFixed(1)}%"></span>` : ""}
+                </span>
+                <span class="ws-fraction">${ws.done}/${ws.total}</span>
+                <span class="ws-chev ${expanded ? "open" : ""}" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                </span>
+              </span>
+            </span>
+            ${ws.goal && (!wsComplete || expanded) ? `<span class="ws-goal">${esc(ws.goal)}</span>` : ""}
+            ${ws.hasActive && currentLineText ? `<span class="ws-current-line"><strong>当前</strong>${esc(currentLineText)}</span>` : ""}
+          </button>
+          ${expanded ? `
+            <div class="ws-members">
+              ${ws.members.length > 0 ? ws.members.map((m) => {
+                const k = memberStateKey(m);
+                const isWork = k === "working" || k === "retrying";
+                const act = k === "error"
+                  ? fmtError(m.lastError)
+                  : (m.lastActivity || (m.queueInfo?.reason === "path_lock_conflict" ? `等待 @${m.queueInfo.blockingWorker || "其他成员"} 释放路径锁` : memberStateLabel(m)));
+                return `
+                  <button type="button" class="ws-member-row" data-open-worker="${esc(m.name)}">
+                    ${beeAvatarHtml(m.name, { size: "md", role: m.role, statusBadge: memberBadge(m), working: isWork })}
+                    <span class="ws-member-main">
+                      <span class="ws-member-top">
+                        <span class="ws-member-name ${m.killed ? "killed" : ""}">@${esc(m.name)}</span>
+                        ${engineTag(m.engine, m.role)}
+                        ${getPermissionChips(m, { compact: true })}
+                      </span>
+                      <span class="ws-member-act ${k === "error" ? "error" : ""}">${esc(stripMarkdownPreview(act))}</span>
+                    </span>
+                  </button>`;
+              }).join("") : `<div style="padding:10px 15px;font-size:12px;color:var(--fg-2);">暂无成员</div>`}
+            </div>` : ""}
+        </section>`;
+    }).join("")}` : "";
+
+  // Section 6: 团队成员 (Coordinator honeycomb card + live workers list)
+  const board = getBoard();
+  const lastCoordPost = [...board].reverse().find((p) => p.agent === "coordinator" && !p.silent);
+  const coordSub = lastCoordPost?.text
+    ? stripMarkdownPreview(lastCoordPost.text)
+    : runningWorkers.length > 0
+      ? `运行中 · ${runningWorkers.length} 个成员工作中`
+      : "等待指令";
+  const coordSleepy = runningWorkers.length === 0;
+  const coordHiveBgSvg = `<svg class="coord-hive-bg" viewBox="0 0 56 56" fill="none" stroke="#6b7280" stroke-width="1" aria-hidden="true">
+    <polygon points="14,2 25,8 25,20 14,26 3,20 3,8"/>
+    <polygon points="36,2 47,8 47,20 36,26 25,20 25,8"/>
+    <polygon points="25,20 36,26 36,38 25,44 14,38 14,26"/>
+    <polygon points="47,20 58,26 58,38 47,44 36,38 36,26"/>
+    <polygon points="14,38 25,44 25,56 14,62 3,56 3,44"/>
+    <polygon points="36,38 47,44 47,56 36,62 25,56 25,44"/>
+  </svg>`;
+  const coordPal = beePalette("coordinator", { isCoordinator: true });
+  const teamHtml = `
+    <div class="ov-section-head">
+      <h2 class="ov-section-title">团队成员</h2>
+    </div>
+    <button type="button" class="team-coord-card" data-open-worker="coordinator">
+      <span class="coord-hive-tile" aria-hidden="true">
+        ${coordHiveBgSvg}
+        ${coordSleepy ? `<span class="bee-z-mark">Z</span>` : ""}
+        <svg viewBox="0 -2 18 19" width="38" height="36" style="position:relative;z-index:1;overflow:visible;" shape-rendering="crispEdges">${beeGlyphElements(coordPal, { isCoordinator: true, working: !coordSleepy, seed: "coordinator" })}</svg>
+      </span>
+      <span class="team-coord-main">
+        <span class="team-coord-title">协调器</span>
+        <span class="team-coord-sub">${esc(coordSub)}</span>
+      </span>
+    </button>
+    ${liveWorkers.length > 0 ? `
+      <div class="team-list-card">
+        ${liveWorkers.map((m) => {
+          const k = memberStateKey(m);
+          const isWork = k === "working" || k === "retrying";
+          const act = k === "error"
+            ? fmtError(m.lastError)
+            : (m.lastActivity || memberStateLabel(m));
+          return `
+            <button type="button" class="team-worker-row" data-open-worker="${esc(m.name)}">
+              ${beeAvatarHtml(m.name, { size: "md", role: m.role, statusBadge: memberBadge(m), working: isWork })}
+              <span class="ws-member-main">
+                <span class="ws-member-top">
+                  <span class="ws-member-name">@${esc(m.name)}</span>
+                  ${engineTag(m.engine, m.role)}
+                  <span class="chip ${k === "error" ? "danger" : k === "working" ? "info" : k === "done" ? "success" : k === "retrying" || k === "queued" ? "warning" : ""}">${esc(memberStateLabel(m))}</span>
+                </span>
+                <span class="ws-member-act ${k === "error" ? "error" : ""}">${esc(stripMarkdownPreview(act))}</span>
+              </span>
+            </button>`;
+        }).join("")}
+      </div>` : ""}`;
+
+  setHtml(el, `${goalCard}${runningCard}${progressCard}${attHtml}${tlHtml}${wsHtml}${teamHtml}`);
+  if (scroller) scroller.scrollTop = prevTop;
+}
+
+/* ============================
+   TAB 2: 看板 (1:1 Screenshot 2)
+   ============================ */
+function renderBoardControls() {
+  const channels = getChannels();
+  const bar = $("board-filter-bar");
+  const filterBtn = $("btn-board-filter");
+  const showBar = state.boardFilterOpen || channels.length > 1;
+  if (bar) {
+    bar.classList.toggle("hidden", !showBar);
+    if (showBar) {
+      const pills = [
+        `<button type="button" class="ch-pill ${state.selectedChannel === "all" ? "active" : ""}" data-select-ch="all">#全部</button>`,
+        ...channels.filter((c) => !c.archived || c.name === state.selectedChannel).map((c) =>
+          `<button type="button" class="ch-pill ${state.selectedChannel === c.name ? "active" : ""}" data-select-ch="${esc(c.name)}">#${esc(c.name)}${c.postCount > 0 ? ` <span style="opacity:.65;">${c.postCount}</span>` : ""}</button>`
+        ),
+        `<button type="button" class="ch-pill" data-toggle-ch-create title="新建频道">+ 新建频道</button>`,
+      ];
+      setHtml(bar, pills.join(""));
+    }
+  }
+  filterBtn?.classList.toggle("active", state.boardFilterOpen);
+  $("board-create-ch-box")?.classList.toggle("hidden", !state.createChOpen);
+}
+
+function renderMessageRow(post, { inThread = false } = {}) {
+  const m = findMember(post.agent);
+  const recipients = parseMentionsFromPost(post);
+  const routeText = recipients.length > 0 ? `→ ${recipients.slice(0, 4).join(" ")}${recipients.length > 4 ? ` +${recipients.length - 4}` : ""}` : "";
+  const isSelected = !inThread && state.openThreadRoot === post.seq;
+  const summary = !inThread ? getThreadSummary(post.seq) : null;
+  const isLong = !inThread && (String(post.text || "").length > 260 || String(post.text || "").split("\n").length > 5);
+  const expanded = state.expandedMsgs.has(post.seq);
+  const clamped = isLong && !expanded;
+
+  const chNote = !inThread && state.selectedChannel === "all" && post.channel && post.channel !== "main"
+    ? `#${post.channel} · ` : "";
+  const metaRight = `${chNote}#${post.seq} · ${fmtTime(post.ts)}`;
+
+  const participantsText = summary?.participants?.length
+    ? summary.participants.slice(0, 3).map((p) => `@${p}`).join(" ") + (summary.participants.length > 3 ? ` 等 ${summary.participants.length} 人` : "")
+    : "";
+
+  const inlineArtIds = new Set();
+  if (typeof post.text === "string") {
+    const artRe = /artifact:\/\/([A-Za-z0-9._:-]*[A-Za-z0-9_-])/g;
+    let am;
+    while ((am = artRe.exec(post.text)) !== null) inlineArtIds.add(am[1]);
+  }
+  const artPills = Array.isArray(post.artifacts) && post.artifacts.length > 0
+    ? post.artifacts.map((aid) => {
+        const id = typeof aid === "string" ? aid : aid?.id;
+        if (!id || (!clamped && inlineArtIds.has(id))) return "";
+        return `<button type="button" class="tok-artifact" data-open-artifact="${esc(id)}">📎 ${esc(id)}</button>`;
+      }).filter(Boolean).join("")
+    : "";
+
+  return `
+    <article class="msg-row ${isSelected ? "active-thread" : ""}" data-msg-seq="${esc(post.seq)}">
+      ${beeAvatarHtml(post.agent || "system", { size: "md", role: m?.role, working: Boolean(m && !m.killed && ["working", "retrying"].includes(memberStateKey(m))) })}
+      <div class="msg-col">
+        <div class="msg-meta">
+          <div class="msg-meta-left">
+            ${m
+              ? `<button type="button" class="msg-author" data-open-worker="${esc(post.agent)}">@${esc(post.agent)}</button>`
+              : `<span class="msg-author">@${esc(post.agent || "system")}</span>`}
+            ${routeText ? `<span class="msg-route">${esc(routeText)}</span>` : ""}
+            ${m ? engineTag(m.engine, m.role) : ""}
+            ${post.silent ? `<span class="chip warning">静默</span>` : ""}
+          </div>
+          <span class="msg-meta-right">${esc(metaRight)}</span>
+        </div>
+        <div class="msg-body-wrap ${clamped ? "clamped" : ""}" ${isLong ? `data-toggle-msg="${esc(post.seq)}" title="${expanded ? "点击收起" : "点击展开全文"}"` : ""}>
+          <div class="msg-body">${renderMarkdown(post.text, { richBoard: true })}</div>
+        </div>
+        ${(artPills || summary || !inThread) ? `
+          <div class="msg-foot">
+            ${artPills}
+            ${summary ? `
+              <button type="button" class="thread-pill" data-open-thread="${esc(post.seq)}">
+                <span>💬 ${summary.replyCount} 条回复</span>
+                ${participantsText ? `<span style="color:var(--fg-2);">· ${esc(participantsText)}</span>` : ""}
+                <span aria-hidden="true">›</span>
+              </button>` : ""}
+            ${!inThread ? `<button type="button" class="msg-reply-link" data-open-thread="${esc(post.seq)}" data-focus-reply="1">回复话题</button>` : ""}
+          </div>` : ""}
+      </div>
+    </article>`;
+}
+
+function updateJumpLatestBtn() {
+  const btn = $("btn-jump-latest");
+  const feed = $("board-feed");
+  if (!btn || !feed) return;
+  const hasOverflow = feed.scrollHeight > feed.clientHeight + 40;
+  btn.classList.toggle("hidden", !hasOverflow || state.boardAtBottom);
+}
+
+function renderBoardFeed() {
+  const feed = $("board-feed");
+  if (!feed) return;
+  const prevTop = feed.scrollTop;
+
+  if (!state.swarm) {
+    setHtml(feed, `<div class="empty-state"><div class="empty-sub">未绑定蜂群</div></div>`);
+    return;
+  }
+
+  const allBoard = getBoard();
+  const q = state.boardQuery.trim().toLowerCase();
+  const topLevel = allBoard.filter((p) => {
+    if (p.replyTo != null || p.rootSeq != null) return false;
+    if (state.selectedChannel !== "all" && (p.channel || "main") !== state.selectedChannel) return false;
+    if (!q) return true;
+    return `${p.agent || ""} ${p.text || ""} #${p.channel || "main"} #${p.seq}`.toLowerCase().includes(q);
+  });
+
+  const truncNote = state.swarm.boardTruncated
+    ? `<div class="feed-notice">仅显示最近 ${allBoard.length} 条 / 共 ${state.swarm.totalBoardPosts || allBoard.length} 条</div>`
+    : "";
+
+  const body = topLevel.length > 0
+    ? topLevel.map((p) => renderMessageRow(p)).join("")
+    : `<div class="empty-state"><div class="empty-sub">${q ? "没有匹配的消息" : "暂无消息"}</div></div>`;
+
+  setHtml(feed, truncNote + body);
+  feed.scrollTop = prevTop;
+  updateJumpLatestBtn();
+}
+
+function renderThreadDrawer() {
+  const drawer = $("thread-drawer");
+  const body = $("thread-body");
+  const titleEl = $("thread-title");
+  if (!drawer || !body) return;
+  if (state.openThreadRoot == null) { drawer.classList.add("hidden"); return; }
+  drawer.classList.remove("hidden");
+
+  const prevTop = body.scrollTop;
+  const rootSeq = state.openThreadRoot;
+  const td = state.threadData;
+  const allBoard = getBoard();
+  const root = td?.root || allBoard.find((p) => p.seq === rootSeq) || null;
+  const replies = Array.isArray(td?.replies)
+    ? td.replies
+    : allBoard.filter((p) => (p.rootSeq === rootSeq || p.replyTo === rootSeq) && p.seq !== rootSeq);
+  const ch = td?.channel || root?.channel || "main";
+  const participants = Array.isArray(td?.participants) && td.participants.length > 0
+    ? td.participants
+    : [...new Set([root?.agent, ...replies.map((r) => r.agent)].filter(Boolean))];
+
+  if (titleEl) titleEl.textContent = `子话题 · #${ch} #${rootSeq}`;
+  if (state.threadLoading && !root) return setHtml(body, `<div class="empty-state"><div class="empty-sub">加载中...</div></div>`);
+  if (state.threadError && !root) return setHtml(body, `<div class="empty-state"><div class="empty-sub">${esc(state.threadError)}</div></div>`);
+  if (!root) return setHtml(body, `<div class="empty-state"><div class="empty-sub">未找到该话题</div></div>`);
+
+  const partsHtml = participants.length > 0
+    ? `<div class="thread-parts"><span>参与者</span>${participants.map((p) => `<span class="chip">@${esc(p)}</span>`).join("")}</div>`
+    : "";
+  const repliesHtml = replies.length > 0
+    ? replies.map((r) => renderMessageRow(r, { inThread: true })).join("")
+    : `<div style="padding:20px 0;text-align:center;font-size:12px;color:var(--fg-2);">${state.threadLoading ? "同步中..." : "暂无回复"}</div>`;
+
+  setHtml(body, `${renderMessageRow(root, { inThread: true })}${partsHtml}<div class="thread-divider">${replies.length} 条回复</div>${repliesHtml}`);
+  body.scrollTop = prevTop;
+}
+
+function syncBoardComposerInput() {
+  const ch = state.composerChannel || "main";
+  const input = $("board-composer-input");
+  if (input && document.activeElement !== input) {
+    input.value = state.channelDrafts.get(ch) || "";
+    input.placeholder = `在 #${ch} 发送消息...`;
+    autoResizeTextarea(input);
+  }
+  const chChip = $("board-ch-chip");
+  if (chChip) chChip.textContent = `#${ch}`;
+  $("board-silent-btn")?.classList.toggle("active", Boolean(state.channelSilent.get(ch)));
+}
+
+function syncThreadComposerInput() {
+  const seq = state.openThreadRoot;
+  const input = $("thread-composer-input");
+  if (input && document.activeElement !== input) {
+    input.value = seq != null ? (state.threadDrafts.get(seq) || "") : "";
+    autoResizeTextarea(input);
+  }
+  $("thread-silent-btn")?.classList.toggle("active", seq != null && Boolean(state.threadSilent.get(seq)));
+}
+
+/* ============================
+   TAB 3: 成员 (1:1 Screenshot 3)
+   ============================ */
+function lastPostTextForMember(m) {
+  if (m.lastError) return fmtError(m.lastError);
+  if (m.last_post_seq) {
+    const p = getBoard().find((x) => x.seq === m.last_post_seq);
+    if (p?.text) return stripMarkdownPreview(p.text);
+  }
+  if (m.lastActivity) return stripMarkdownPreview(m.lastActivity);
+  return memberStateLabel(m);
+}
+
+function renderMemberListItem(m, retired = false) {
+  const isCoord = m.role === "coordinator";
+  const selected = state.inspectorOpen && state.selectedWorker === m.name;
+  const rightBits = [];
+  const modelLabel = isCoord
+    ? (m.resolvedModel || m.model || "协调器")
+    : (m.resolvedModel || m.model || engineLabel(m.engine));
+  if (modelLabel && !(isCoord && modelLabel === "协调器")) rightBits.push(modelLabel);
+  if (m.last_post_seq) rightBits.push(`#${m.last_post_seq}`);
+  const roleDesc = isCoord
+    ? "协调器"
+    : (m.lastActivity
+      ? stripMarkdownPreview(m.lastActivity)
+      : (Array.isArray(m.ownedPaths) && m.ownedPaths.length > 0 ? m.ownedPaths.map(shortPath).join(", ") : memberStateLabel(m)));
+  const preview = lastPostTextForMember(m);
+  const k = memberStateKey(m);
+
+  return `
+    <button type="button" class="member-item ${retired ? "retired" : ""} ${selected ? "selected" : ""}" data-open-worker="${esc(m.name)}">
+      ${beeAvatarHtml(m.name, { size: "lg", role: m.role, statusBadge: retired ? null : memberBadge(m), working: !retired && (k === "working" || k === "retrying") })}
+      <span class="member-item-col">
+        <span class="member-item-row1">
+          <span class="member-item-id">
+            <span class="member-item-name">@${esc(m.name)}</span>
+            <span class="member-item-role">${esc(roleDesc)}</span>
+          </span>
+          <span class="member-item-right">${esc(rightBits.join(" · "))}</span>
+        </span>
+        <span class="member-item-preview ${k === "error" ? "error" : ""}">${esc(preview)}</span>
+      </span>
+    </button>`;
+}
+
+function renderMembers() {
+  const listEl = $("members-list");
+  if (!listEl) return;
+  const prevTop = listEl.scrollTop;
+
+  if (!state.swarm) {
+    setHtml(listEl, `<div class="empty-state"><div class="empty-sub">未绑定蜂群</div></div>`);
+    return;
+  }
+
+  const q = state.membersQuery.trim().toLowerCase();
+  const matches = (m) => !q || `${m.name} ${m.engine || ""} ${m.model || ""} ${m.lastActivity || ""} ${(m.ownedPaths || []).join(" ")}`.toLowerCase().includes(q);
+  const members = getMembers().filter(matches);
+  const active = members.filter((m) => !m.killed);
+  active.sort((a, b) => (a.role === "coordinator" ? -1 : b.role === "coordinator" ? 1 : (b.last_post_seq || 0) - (a.last_post_seq || 0)));
+  const retired = members.filter((m) => m.killed);
+  retired.sort((a, b) => (b.last_post_seq || 0) - (a.last_post_seq || 0));
+
+  const activeHtml = active.length > 0
+    ? active.map((m) => renderMemberListItem(m, false)).join("")
+    : `<div style="padding:20px 0;text-align:center;font-size:12px;color:var(--fg-2);">${q ? "没有匹配的成员" : "暂无活跃成员"}</div>`;
+
+  const retiredHtml = retired.length > 0 ? `
+    <button type="button" class="retired-divider" data-toggle-retired>
+      <span>已退役 ${retired.length}</span>
+      <span class="chev-icon ${state.showRetiredMembers ? "open" : ""}" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+      </span>
+    </button>
+    ${state.showRetiredMembers ? retired.map((m) => renderMemberListItem(m, true)).join("") : ""}` : "";
+
+  setHtml(listEl, activeHtml + retiredHtml);
+  listEl.scrollTop = prevTop;
+}
+
+function renderWorkerInspectorHeader() {
+  const pane = $("worker-inspector");
+  const head = $("inspector-head");
+  const barTitle = $("inspector-bar-title");
+  const compWrap = $("inspector-composer");
+  if (!pane || !head) return;
+
+  const m = state.inspectorOpen ? findMember(state.selectedWorker) : null;
+  if (!m) { pane.classList.add("hidden"); return; }
+  pane.classList.remove("hidden");
+  if (barTitle) barTitle.textContent = `@${m.name}`;
+
+  if (document.activeElement && head.contains(document.activeElement) && document.activeElement.tagName === "SELECT") {
+    return;
+  }
+
+  const k = memberStateKey(m);
+  const isCoord = m.role === "coordinator";
+  const canInterrupt = !isCoord && !m.killed && (k === "working" || k === "retrying");
+  const killConfirmed = isConfirmed("kill", m.name);
+  const models = getModelsForEngine(m.engine);
+  const currentModel = m.resolvedModel || m.model || (models[0]?.id || "");
+  const matchedModel = models.find((x) => x.id === currentModel || x.label === currentModel) || models[0];
+  const efforts = matchedModel?.efforts || ["low", "medium", "high"];
+  const currentEffort = m.effort || matchedModel?.defaultEffort || efforts[0] || "medium";
+  const tok = getMemberUsageTokens(m);
+
+  const controlsHtml = !isCoord && !m.killed && models.length > 0 ? `
+    <div class="ins-controls">
+      <label class="ctrl-label">模型
+        <select class="select-sm" data-worker-model="${esc(m.name)}" ${state.busyAction ? "disabled" : ""}>
+          ${models.map((mod) => `<option value="${esc(mod.id)}" ${mod.id === currentModel ? "selected" : ""}>${esc(mod.label)}</option>`).join("")}
+        </select>
+      </label>
+      <label class="ctrl-label">推理
+        <select class="select-sm" data-worker-effort="${esc(m.name)}" ${state.busyAction ? "disabled" : ""}>
+          ${efforts.map((ef) => `<option value="${esc(ef)}" ${ef === currentEffort ? "selected" : ""}>${esc(ef)}</option>`).join("")}
+        </select>
+      </label>
+    </div>` : "";
+
+  const errHtml = m.lastError ? `<div class="ins-banner danger">${esc(fmtError(m.lastError))}</div>` : "";
+  const vioHtml = Array.isArray(m.scopeViolations) && m.scopeViolations.length > 0
+    ? `<div class="ins-banner warning">越界修改警告：${esc(m.scopeViolations.map((v) => (typeof v === "string" ? v : v.path)).filter(Boolean).join(", "))}</div>`
+    : "";
+
+  setHtml(head, `
+    <div class="ins-row-top">
+      <div class="ins-identity">
+        ${beeAvatarHtml(m.name, { size: "sm", role: m.role, statusBadge: memberBadge(m), working: k === "working" || k === "retrying" })}
+        <span class="ins-name">@${esc(m.name)}</span>
+        ${isCoord ? `<span class="chip">协调器</span>` : engineTag(m.engine, m.role)}
+        <span class="chip ${k === "error" ? "danger" : k === "working" ? "info" : k === "retrying" || k === "queued" ? "warning" : ""}">${esc(memberStateLabel(m))}</span>
+      </div>
+      <div class="ins-actions">
+        ${canInterrupt ? `<button type="button" class="btn sm" data-interrupt-worker="${esc(m.name)}" ${state.busyAction ? "disabled" : ""}>中断</button>` : ""}
+        ${!isCoord && !m.killed ? `<button type="button" class="btn sm danger" data-kill-worker="${esc(m.name)}" ${state.busyAction ? "disabled" : ""}>${killConfirmed ? "确认终止" : "终止"}</button>` : ""}
+      </div>
+    </div>
+    <div class="ins-meta">
+      ${getPermissionChips(m)}
+      <span>${m.turns || 0} 轮</span>
+      ${tok > 0 ? `<span>${fmtTokens(tok)} tokens</span>` : ""}
+      ${m.addedBy ? `<span>由 @${esc(m.addedBy)} 派发</span>` : ""}
+    </div>
+    ${controlsHtml}
+    ${errHtml}
+    ${vioHtml}
+    <div class="subtabs">
+      <button type="button" class="subtab-btn ${state.workerTab === "stream" ? "active" : ""}" data-wtab="stream">执行流</button>
+      <button type="button" class="subtab-btn ${state.workerTab === "output" ? "active" : ""}" data-wtab="output">最终产出</button>
+      <button type="button" class="subtab-btn ${state.workerTab === "git" ? "active" : ""}" data-wtab="git">Git</button>
+    </div>
+  `);
+
+  compWrap?.classList.remove("hidden");
+  const noticeEl = $("worker-composer-notice");
+  const boxEl = $("worker-composer-box");
+  if (isCoord) {
+    noticeEl.textContent = "协调器通过看板消息调度成员";
+    noticeEl.classList.remove("hidden");
+    boxEl.classList.add("hidden");
+  } else if (m.pure) {
+    noticeEl.textContent = "纯执行 worker 仅支持单轮运行，不支持继续对话";
+    noticeEl.classList.remove("hidden");
+    boxEl.classList.add("hidden");
+  } else if (m.killed) {
+    noticeEl.textContent = "该成员已退役";
+    noticeEl.classList.remove("hidden");
+    boxEl.classList.add("hidden");
+  } else {
+    noticeEl.classList.add("hidden");
+    boxEl.classList.remove("hidden");
+    const hint = $("worker-composer-hint");
+    if (hint) hint.textContent = `发送至 #main 并 @${m.name}`;
+  }
+}
+
+function syncWorkerComposerInput() {
+  const name = state.selectedWorker;
+  const input = $("worker-composer-input");
+  if (input && document.activeElement !== input) {
+    input.value = name ? (state.workerDrafts.get(name) || "") : "";
+    input.placeholder = name ? `向 @${name} 发送后续指令...` : "向该成员发送指令...";
+    autoResizeTextarea(input);
+  }
+}
+
+function normalizeTranscriptItems(detail) {
+  const raw = detail?.transcript;
+  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw?.items)) return raw.items;
+  if (Array.isArray(raw?.events)) return raw.events;
+  return [];
+}
+
+function extractFinalOutput(detail) {
+  if (!detail) return "";
+  if (typeof detail.finalAnswer === "string" && detail.finalAnswer.trim()) return detail.finalAnswer;
+  const items = normalizeTranscriptItems(detail);
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    const kind = String(it?.kind || it?.type || it?.role || "").toLowerCase();
+    if (["assistant", "agent_message", "agentmessage", "final", "message"].includes(kind)) {
+      const txt = it.text || it.content || it.message;
+      if (typeof txt === "string" && txt.trim()) return txt;
+    }
+  }
+  return "";
+}
+
+function renderStreamStep(item, idx, workerName) {
+  const kind = String(item?.kind || item?.type || item?.role || "event").toLowerCase();
+  const text = typeof item?.text === "string" ? item.text : (typeof item?.message === "string" ? item.message : (typeof item?.content === "string" ? item.content : ""));
+
+  if (kind === "user" || kind === "user_message" || kind === "prompt") {
+    return `<div class="user-turn"><div class="turn-role">输入</div><div>${esc(text)}</div></div>`;
+  }
+  if (kind === "assistant" || kind === "agent_message" || kind === "agentmessage" || kind === "final" || kind === "message") {
+    return `<div class="agent-turn">${renderMarkdown(text)}</div>`;
+  }
+
+  const key = `${workerName}:${item?.id || item?.seq || idx}:${kind}`;
+  const open = state.expandedSteps.has(key);
+  let badgeLabel = "STEP";
+  let summary = "";
+  let bodyHtml = "";
+  let metaText = "";
+
+  if (kind.includes("command") || kind === "shell" || kind === "exec") {
+    badgeLabel = "CMD";
+    summary = item.command || item.cmd || item.summary || text.split("\n")[0] || "command";
+    const out = [item.output, item.stdout, item.stderr, item.aggregatedOutput].filter(Boolean).join("\n");
+    bodyHtml = out ? `<pre class="code-box">${esc(out)}</pre>` : `<div style="font-size:11.5px;color:var(--fg-2);">无输出</div>`;
+    const parts = [];
+    if (item.exitCode != null) parts.push(`exit ${item.exitCode}`);
+    if (item.durationMs != null) parts.push(fmtDuration(item.durationMs));
+    metaText = parts.join(" · ");
+  } else if (kind.includes("file") || kind === "patch" || kind === "diff") {
+    badgeLabel = "DIFF";
+    const changes = Array.isArray(item.changes) ? item.changes : null;
+    summary = item.path || item.file || (changes ? changes.map((c) => basename(c.path || c)).join(", ") : "") || item.summary || "file change";
+    const diff = item.diff || item.patch || (changes ? changes.map((c) => `${c.path || ""}\n${c.diff || ""}`).join("\n\n") : "") || text;
+    bodyHtml = diff ? `<pre class="code-box">${renderDiff(diff)}</pre>` : `<div style="font-size:11.5px;color:var(--fg-2);">已变更文件</div>`;
+  } else if (kind.includes("tool") || kind.includes("mcp")) {
+    badgeLabel = "TOOL";
+    summary = item.toolName || item.tool || item.name || item.summary || "tool call";
+    const payload = [];
+    if (item.arguments != null || item.args != null || item.input != null) {
+      const a = item.arguments ?? item.args ?? item.input;
+      payload.push(`参数:\n${typeof a === "string" ? a : JSON.stringify(a, null, 2)}`);
+    }
+    if (item.result != null || item.output != null) {
+      const r = item.result ?? item.output;
+      payload.push(`结果:\n${typeof r === "string" ? r : JSON.stringify(r, null, 2)}`);
+    }
+    if (payload.length === 0 && text) payload.push(text);
+    bodyHtml = payload.length ? `<pre class="code-box">${esc(payload.join("\n\n"))}</pre>` : `<div style="font-size:11.5px;color:var(--fg-2);">无详细信息</div>`;
+    if (item.status) metaText = String(item.status);
+  } else {
+    badgeLabel = kind.slice(0, 6).toUpperCase();
+    summary = item.summary || item.title || text.split("\n")[0] || JSON.stringify(item).slice(0, 80);
+    bodyHtml = `<pre class="code-box">${esc(text || JSON.stringify(item, null, 2))}</pre>`;
+  }
+
+  return `
+    <div class="step-card ${open ? "open" : ""}">
+      <button type="button" class="step-head" data-toggle-step="${esc(key)}">
+        <span class="step-chev">▸</span>
+        <span class="step-kind">${esc(badgeLabel)}</span>
+        <span class="step-summary">${esc(summary)}</span>
+        ${metaText ? `<span class="step-meta">${esc(metaText)}</span>` : ""}
+      </button>
+      ${open ? `<div class="step-body">${bodyHtml}</div>` : ""}
+    </div>`;
+}
+
+function renderWorkerInspectorBody() {
+  const body = $("inspector-body");
+  if (!body || !state.inspectorOpen) return;
+  const prevTop = body.scrollTop;
+  const wasNearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 64;
+  const m = findMember(state.selectedWorker);
+  if (!m) return;
+  if (state.workerLoading && !state.workerDetail) return setHtml(body, `<div class="empty-state"><div class="empty-sub">加载执行记录中...</div></div>`);
+  if (state.workerError && !state.workerDetail) return setHtml(body, `<div class="empty-state"><div class="empty-sub">${esc(state.workerError)}</div></div>`);
+
+  const detail = state.workerDetail;
+  if (state.workerTab === "stream") {
+    const items = normalizeTranscriptItems(detail);
+    const liveText = typeof detail?.liveText === "string" ? detail.liveText : "";
+    const stepsHtml = items.map((it, i) => renderStreamStep(it, i, m.name)).join("");
+    const liveHtml = liveText.trim()
+      ? `<div class="live-stream-box"><div class="live-stream-head"><span class="dot sm working"></span><span>实时输出</span></div><div>${renderMarkdown(liveText)}</div></div>`
+      : "";
+    setHtml(body, (stepsHtml || liveHtml)
+      ? `<div class="stream-list">${stepsHtml}${liveHtml}</div>`
+      : `<div class="empty-state"><div class="empty-sub">暂无执行记录</div></div>`);
+    body.scrollTop = liveText && wasNearBottom ? body.scrollHeight : prevTop;
+    return;
+  }
+
+  if (state.workerTab === "output") {
+    const out = extractFinalOutput(detail);
+    if (!out) return setHtml(body, `<div class="empty-state"><div class="empty-sub">尚未产出最终结果</div></div>`);
+    setHtml(body, `
+      <div class="output-toolbar">
+        <div class="mini-seg">
+          <button type="button" data-worker-raw="0" class="${state.workerRaw ? "" : "active"}">Markdown</button>
+          <button type="button" data-worker-raw="1" class="${state.workerRaw ? "active" : ""}">Raw</button>
+        </div>
+        <button type="button" class="btn sm quiet" data-copy-output>复制</button>
+      </div>
+      ${state.workerRaw ? `<pre class="code-box" style="max-height:none;">${esc(out)}</pre>` : renderMarkdown(out)}
+    `);
+    body.scrollTop = prevTop;
+    return;
+  }
+
+  const git = detail?.git;
+  if (!git) return setHtml(body, `<div class="empty-state"><div class="empty-sub">${state.workerLoading ? "读取 Git 状态中..." : "暂无 Git 信息"}</div></div>`);
+  if (git.error) return setHtml(body, `<div class="ins-banner warning">${esc(git.error)}</div>`);
+  const files = Array.isArray(git.files) ? git.files : Array.isArray(git.changedFiles) ? git.changedFiles : [];
+  const added = git.additions ?? git.added ?? git.insertions ?? files.reduce((a, f) => a + Number(f.additions || f.added || 0), 0);
+  const removed = git.deletions ?? git.removed ?? files.reduce((a, f) => a + Number(f.deletions || f.removed || 0), 0);
+  const branch = git.branch || m.workspace?.branch || "—";
+  const mode = git.workspaceMode || m.workspace?.mode || "shared";
+
+  setHtml(body, `
+    <div class="git-summary">
+      <span>分支 <strong class="mono">${esc(branch)}</strong></span>
+      <span class="chip ghost">${esc(mode)}</span>
+      <span class="git-stat"><span class="diff-add">+${added}</span><span class="diff-del">-${removed}</span></span>
+      <span style="color:var(--fg-2);">${files.length} 个变更文件</span>
+    </div>
+    ${files.length > 0 ? files.map((f) => {
+      const p = typeof f === "string" ? f : (f.path || f.file || "");
+      const st = typeof f === "object" ? (f.status || "") : "";
+      const fa = typeof f === "object" ? (f.additions ?? f.added ?? null) : null;
+      const fd = typeof f === "object" ? (f.deletions ?? f.removed ?? null) : null;
+      return `<div class="git-file-row">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">${st ? `<span class="chip mono">${esc(st)}</span>` : ""}<span class="mono truncate" title="${esc(p)}">${esc(p)}</span></div>
+        ${fa != null || fd != null ? `<span class="git-stat"><span class="diff-add">+${fa ?? 0}</span><span class="diff-del">-${fd ?? 0}</span></span>` : ""}
+      </div>`;
+    }).join("") : `<div style="padding:18px 0;text-align:center;font-size:12px;color:var(--fg-2);">工作区干净，无未提交变更</div>`}
+    ${git.diff ? `<div style="margin-top:12px;"><pre class="code-box" style="padding:10px;border-radius:8px;border:1px solid var(--bd-1);background:var(--bg-1);">${renderDiff(git.diff)}</pre></div>` : ""}
+  `);
+  body.scrollTop = prevTop;
+}
+
+/* ============================
+   TAB 4: 关系图 (Flat-Top Honeycomb Hive)
+   ============================ */
+function flatHexPath(cx, cy, r) {
+  const h = (Math.sqrt(3) / 2) * r;
+  const x0 = (cx - 0.5 * r).toFixed(1), y0 = (cy - h).toFixed(1);
+  const x1 = (cx + 0.5 * r).toFixed(1), y1 = (cy - h).toFixed(1);
+  const x2 = (cx + r).toFixed(1), y2 = cy.toFixed(1);
+  const x3 = (cx + 0.5 * r).toFixed(1), y3 = (cy + h).toFixed(1);
+  const x4 = (cx - 0.5 * r).toFixed(1), y4 = (cy + h).toFixed(1);
+  const x5 = (cx - r).toFixed(1), y5 = cy.toFixed(1);
+  return `M ${x0} ${y0} L ${x1} ${y1} L ${x2} ${y2} L ${x3} ${y3} L ${x4} ${y4} L ${x5} ${y5} Z`;
+}
+
+function renderProgressHex(cx, cy, r) {
+  const d = flatHexPath(cx, cy, r);
+  return `<path d="${d}" fill="none" stroke="var(--hex-stroke)" stroke-width="1.5" stroke-linejoin="round"/>`;
+}
+
+function wrapHexTitle(title, maxChars = 15, maxLines = 2) {
+  const clean = String(title || "").trim();
+  if (clean.length <= maxChars) return [clean];
+  const words = clean.split(/\s+/);
+  const lines = [];
+  let cur = "";
+  for (const w of words) {
+    const next = cur ? `${cur} ${w}` : w;
+    if (next.length <= maxChars) {
+      cur = next;
+    } else {
+      if (cur) lines.push(cur);
+      cur = w;
+      if (lines.length === maxLines - 1) break;
+    }
+  }
+  if (cur) lines.push(cur);
+  // Handle single long CJK/no-space token
+  if (lines.length === 1 && lines[0].length > maxChars) {
+    const t = lines[0];
+    return [t.slice(0, maxChars), truncateText(t.slice(maxChars), maxChars)];
+  }
+  if (lines.length > maxLines) {
+    const out = lines.slice(0, maxLines);
+    out[maxLines - 1] = truncateText(out[maxLines - 1], maxChars);
+    return out;
+  }
+  // Ensure last line is truncated if original had more words
+  if (lines.join(" ").length < clean.length) {
+    const last = truncateText(lines[lines.length - 1], maxChars);
+    lines[lines.length - 1] = last.endsWith("…") ? last : `${truncateText(last, maxChars - 1)}…`;
+  }
+  return lines;
+}
+
+function hexPositions(count, R, gap = 10) {
+  if (count <= 0) return [];
+  const D = Math.sqrt(3) * R + gap;
+  const dx = (Math.sqrt(3) / 2) * D;
+  const dy = 0.5 * D;
+  if (count === 1) return [{ x: 0, y: -D }];
+  if (count === 2) return [{ x: -dx, y: -dy }, { x: dx, y: -dy }];
+  if (count === 3) return [{ x: 0, y: -D }, { x: -dx, y: dy }, { x: dx, y: dy }];
+  if (count === 4) return [{ x: -dx, y: -dy }, { x: dx, y: -dy }, { x: -dx, y: dy }, { x: dx, y: dy }];
+  if (count === 5) return [{ x: 0, y: -D }, { x: dx, y: -dy }, { x: dx, y: dy }, { x: -dx, y: dy }, { x: -dx, y: -dy }];
+  if (count === 6) return [{ x: 0, y: -D }, { x: dx, y: -dy }, { x: dx, y: dy }, { x: 0, y: D }, { x: -dx, y: dy }, { x: -dx, y: -dy }];
+  // Flat-top axial rings for 7+ groups
+  const axial = [[0, -1], [1, -1], [1, 0], [0, 1], [-1, 1], [-1, 0]];
+  for (let q = -2; q <= 2; q++) {
+    for (let r = -2; r <= 2; r++) {
+      if (Math.max(Math.abs(q), Math.abs(r), Math.abs(q + r)) === 2) axial.push([q, r]);
+    }
+  }
+  return axial.slice(0, count).map(([q, r]) => ({
+    x: dx * q,
+    y: D * (r + q / 2),
+  }));
+}
+
+function buildActiveEdges(posts, curIdx, members) {
+  const sendEdges = []; // active coral message edges
+  const waitEdges = []; // dashed amber waiting edges
+  const activePost = curIdx >= 0 && curIdx < posts.length ? posts[curIdx] : null;
+  if (activePost) {
+    const sender = activePost.agent;
+    const targets = new Set();
+    const m = activePost.mentions;
+    if (m?.all) {
+      for (const mem of members) if (mem.name !== sender && !mem.killed) targets.add(mem.name);
+    }
+    for (const mn of m?.members || []) {
+      if (mn !== sender && members.some((x) => x.name === mn)) targets.add(mn);
+    }
+    if (activePost.replyTo != null) {
+      const parent = posts.find((p) => p.seq === activePost.replyTo);
+      if (parent?.agent && parent.agent !== sender) targets.add(parent.agent);
+    }
+    if (targets.size === 0 && sender && sender !== "coordinator") targets.add("coordinator");
+    for (const to of targets) sendEdges.push({ from: sender, to, seq: activePost.seq });
+  }
+  // Path-lock waits -> Waiting on (amber dashed arrow)
+  for (const mem of members) {
+    if (mem.killed) continue;
+    if (mem.queueInfo?.reason === "path_lock_conflict" && mem.queueInfo.blockingWorker) {
+      waitEdges.push({ from: mem.name, to: mem.queueInfo.blockingWorker, label: "等锁" });
+    }
+  }
+  return { sendEdges, waitEdges, activePost };
+}
+
+function renderHiveSvg(posts, curIdx) {
+  const members = getMembers();
+  const workers = members.filter((m) => m.role !== "coordinator");
+  const groups = getWorkstreams();
+  const R = 114;
+  const H = (Math.sqrt(3) / 2) * R;
+  const centerPos = { x: 0, y: 0 };
+  const positions = hexPositions(groups.length, R, 10);
+
+  const memberCoords = new Map();
+  memberCoords.set("coordinator", { x: 0, y: -14, isCoord: true, r: 26, lblOffset: 40 });
+
+  // Bounding box using flat-top hex extents (±R horizontally, ±H vertically)
+  let minX = -R, maxX = R, minY = -H, maxY = H;
+  for (const p of positions) {
+    minX = Math.min(minX, p.x - R);
+    maxX = Math.max(maxX, p.x + R);
+    minY = Math.min(minY, p.y - H);
+    maxY = Math.max(maxY, p.y + H);
+  }
+  const padX = 20;
+  const padY = 20;
+  const vb = `${(minX - padX).toFixed(0)} ${(minY - padY).toFixed(0)} ${(maxX - minX + padX * 2).toFixed(0)} ${(maxY - minY + padY * 2).toFixed(0)}`;
+
+  // Center coordinator hex (sync counts with historical playback cursor when scrubbing)
+  const isPlayback = state.pbCursor != null && posts.length > 0 && curIdx < posts.length - 1;
+  const upToSeq = isPlayback ? posts[curIdx]?.seq : null;
+  const isDoneNow = (m) => (isPlayback ? isMemberTaskDone(m, { posts, upToSeq }) : (m.killed || memberStateKey(m) === "done"));
+  const isWorkingNow = (m) => !isPlayback && !m.killed && ["working", "retrying"].includes(memberStateKey(m));
+  const doneWorkers = workers.filter(isDoneNow).length;
+
+  const defs = `
+    <defs>
+      <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--amber)"/>
+      </marker>
+      <marker id="arrow-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--coral)"/>
+      </marker>
+    </defs>`;
+
+  const groupHexes = groups.map((g, gi) => {
+    const pos = positions[gi];
+    const gDone = g.members.filter(isDoneNow).length;
+    const lines = wrapHexTitle(g.title, 15, 2);
+    const titleY = pos.y - (lines.length === 2 ? 68 : 62);
+    const titleSvg = lines.map((ln, li) =>
+      `<text x="${pos.x.toFixed(1)}" y="${(titleY + li * 14.5).toFixed(1)}" text-anchor="middle" font-size="12" font-weight="650" fill="var(--fg-0)">${esc(ln)}</text>`
+    ).join("");
+    const countY = titleY + lines.length * 14.5 + 1;
+
+    // Sort active/not-done bees before done/retired bees; cap at 5 + "+N" when count > 6
+    const ordered = [...g.members].sort((a, b) => Number(isDoneNow(a)) - Number(isDoneNow(b)));
+    const overflow = ordered.length > 6 ? ordered.length - 5 : 0;
+    const visible = overflow > 0 ? ordered.slice(0, 5) : ordered;
+    const hidden = overflow > 0 ? ordered.slice(5) : [];
+
+    const slotsFor = (n, hasOverflow) => {
+      if (n === 1) return { pts: [[0, 16]], scale: 1.95, maxLbl: 14, lblSize: 9.6, lblOffset: 26 };
+      if (n === 2) return { pts: [[-46, 16], [46, 16]], scale: 1.85, maxLbl: 15, lblSize: 9.2, lblOffset: 25 };
+      if (n === 3) return { pts: [[-56, 16], [0, 16], [56, 16]], scale: 1.6, maxLbl: 10, lblSize: 9.0, lblOffset: 23 };
+      if (n === 4) return { pts: [[-44, -2], [44, -2], [-44, 44], [44, 44]], scale: 1.55, maxLbl: 11, lblSize: 9.0, lblOffset: 22 };
+      if (n === 5 && hasOverflow) {
+        return { pts: [[-56, -4], [0, -4], [56, -4], [-38, 44], [20, 44]], scale: 1.48, maxLbl: 10, lblSize: 8.8, lblOffset: 22 };
+      }
+      if (n === 5) {
+        return { pts: [[-56, -4], [0, -4], [56, -4], [-34, 44], [34, 44]], scale: 1.48, maxLbl: 10, lblSize: 8.8, lblOffset: 22 };
+      }
+      return { pts: [[-56, -4], [0, -4], [56, -4], [-50, 44], [0, 44], [50, 44]], scale: 1.42, maxLbl: 10, lblSize: 8.6, lblOffset: 21 };
+    };
+
+    const layout = slotsFor(visible.length, overflow > 0);
+    const beeNodes = visible.map((m, mi) => {
+      const [ox, oy] = layout.pts[mi] || [0, 16];
+      const bx = pos.x + ox;
+      const by = pos.y + oy;
+      const scale = layout.scale;
+      const beeH = 16 * scale;
+      memberCoords.set(m.name, { x: bx, y: by, isCoord: false, r: Math.ceil(beeH * 0.55) + 4, lblOffset: layout.lblOffset });
+      const doneOrRetired = isDoneNow(m);
+      const isWork = isWorkingNow(m);
+      const pal = beePalette(m.name, { silver: doneOrRetired });
+      const shortLbl = truncateText(m.name, layout.maxLbl);
+      const haloColor = memberStateKey(m) === "working" ? "var(--blue)" : memberStateKey(m) === "error" ? "var(--color-text-danger)" : "var(--sage)";
+      const haloR = Math.max(15, Math.ceil(beeH * 0.65));
+      return `
+        <g class="hive-bee-node" data-open-worker="${esc(m.name)}">
+          <title>@${esc(m.name)} (${esc(memberStateLabel(m))})</title>
+          <circle class="hive-node-ring" cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${haloR}" fill="${haloColor}" opacity="0"/>
+          ${beeGlyphElements(pal, { x: Number((bx - 9 * scale).toFixed(1)), y: Number((by - 8 * scale).toFixed(1)), scale, opacity: doneOrRetired ? 0.72 : 1, isCoordinator: false, working: isWork, seed: m.name })}
+          <text x="${bx.toFixed(1)}" y="${(by + layout.lblOffset).toFixed(1)}" text-anchor="middle" font-size="${layout.lblSize}" fill="${doneOrRetired ? "var(--fg-2)" : "var(--fg-0)"}">${esc(shortLbl)}</text>
+        </g>`;
+    }).join("");
+
+    let overflowHtml = "";
+    if (overflow > 0) {
+      const ovX = pos.x + 68;
+      const ovY = pos.y + 44;
+      for (const hm of hidden) {
+        memberCoords.set(hm.name, { x: ovX, y: ovY, isCoord: false, r: 14, lblOffset: 12 });
+      }
+      const hiddenTitle = hidden.map((m) => `@${m.name}`).join(", ");
+      overflowHtml = `
+        <g class="hive-bee-node" data-view="members">
+          <title>另外 ${overflow} 名成员：${esc(hiddenTitle)}</title>
+          <circle cx="${ovX.toFixed(1)}" cy="${ovY.toFixed(1)}" r="13" fill="var(--bg-1)" stroke="var(--bd-0)" stroke-width="1"/>
+          <text x="${ovX.toFixed(1)}" y="${(ovY + 3.5).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--fg-1)">+${overflow}</text>
+        </g>`;
+    }
+
+    return `
+      <g>
+        ${renderProgressHex(pos.x, pos.y, R, gDone, g.total)}
+        ${titleSvg}
+        <text x="${pos.x.toFixed(1)}" y="${countY.toFixed(1)}" text-anchor="middle" font-size="11.2" fill="var(--fg-1)">${gDone}/${g.total}</text>
+        ${beeNodes}
+        ${overflowHtml}
+      </g>`;
+  }).join("");
+
+  // Coordinator hex at center
+  const coordPal = beePalette("coordinator", { isCoordinator: true });
+  const coordScale = 2.45;
+  const coordWorking = !isPlayback && workers.some((m) => !m.killed && ["working", "retrying"].includes(memberStateKey(m)));
+  const coordHex = `
+    <g class="hive-bee-node" data-open-worker="coordinator">
+      <title>@coordinator (协调器)</title>
+      ${renderProgressHex(centerPos.x, centerPos.y, R, doneWorkers, workers.length)}
+      <circle class="hive-node-ring" cx="0" cy="-14" r="26" fill="var(--sage)" opacity="0"/>
+      ${beeGlyphElements(coordPal, { x: Number((-9 * coordScale).toFixed(1)), y: Number((-14 - 8 * coordScale).toFixed(1)), scale: coordScale, isCoordinator: true, working: coordWorking, seed: "coordinator" })}
+      <text x="0" y="26" text-anchor="middle" font-size="12" font-weight="650" fill="var(--fg-0)">协调器</text>
+      <text x="0" y="43" text-anchor="middle" font-size="11" fill="var(--fg-1)">${doneWorkers} of ${workers.length} done</text>
+    </g>`;
+
+  // Edges cleanly avoiding worker names & coordinator crown/label
+  const { sendEdges, waitEdges, activePost } = buildActiveEdges(posts, curIdx, members);
+  const showCoral = state.pbCursor != null || state.pbPlaying || (
+    activePost?.ts && (Date.now() - new Date(activePost.ts).getTime()) < 20000
+  );
+  const drawHiveEdge = (a, b, { stroke, dash = "", marker, arch = "auto", width = 1.9, opacity = 0.92 }) => {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const rA = a.isCoord ? 26 : (a.r || 16);
+    const rB = b.isCoord ? 26 : ((b.r || 16) + 2);
+    const sameRow = Math.abs(dy) < 16;
+    if (sameRow && arch === "over") {
+      const sx = a.x, sy = a.y - (a.isCoord ? 24 : (a.r || 15));
+      const ex = b.x, ey = b.y - (b.isCoord ? 24 : (b.r || 15));
+      const my = Math.min(sy, ey) - 16;
+      return `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${((sx + ex) / 2).toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash ? `stroke-dasharray="${dash}"` : ""} marker-end="${marker}" opacity="${opacity}"/>`;
+    }
+    let sx = a.x + (dx / len) * rA;
+    let sy = a.y + (dy / len) * rA;
+    if (!a.isCoord && dy > 18) {
+      sx = a.x + Math.max(-14, Math.min(14, dx * 0.15));
+      sy = a.y + (a.lblOffset || 22) + 5;
+    } else if (a.isCoord && b.y < -30) {
+      sx = a.x + Math.max(-22, Math.min(22, (b.x - a.x) * 0.2));
+      sy = -44;
+    } else if (a.isCoord && b.y > 50) {
+      sx = a.x + Math.max(-22, Math.min(22, (b.x - a.x) * 0.2));
+      sy = 54;
+    }
+    let ex = b.x - (dx / len) * rB;
+    let ey = b.y - (dy / len) * rB;
+    if (b.isCoord && a.y < -30) {
+      ex = b.x + Math.max(-22, Math.min(22, (a.x - b.x) * 0.2));
+      ey = -44;
+    } else if (b.isCoord && a.y > 50) {
+      ex = b.x + Math.max(-22, Math.min(22, (a.x - b.x) * 0.2));
+      ey = 54;
+    }
+    if (sameRow && arch === "mid") {
+      return `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash ? `stroke-dasharray="${dash}"` : ""} marker-end="${marker}" opacity="${opacity}"/>`;
+    }
+    const cdx = ex - sx, cdy = ey - sy;
+    const clen = Math.hypot(cdx, cdy) || 1;
+    const nx = -cdy / clen, ny = cdx / clen;
+    const touchesCoordFromSide = (a.isCoord && Math.abs(b.y) > 40) || (b.isCoord && Math.abs(a.y) > 40);
+    let bend = arch === "over" ? 24 : arch === "under" ? -24 : 18;
+    if (touchesCoordFromSide) {
+      const otherX = a.isCoord ? b.x : a.x;
+      const desiredSign = otherX < 0 ? 1 : -1;
+      const sign = nx * desiredSign >= 0 ? 1 : -1;
+      bend = sign * 24;
+    }
+    const mx = (sx + ex) / 2 + nx * bend;
+    const my = (sy + ey) / 2 + ny * bend;
+    return `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash ? `stroke-dasharray="${dash}"` : ""} marker-end="${marker}" opacity="${opacity}"/>`;
+  };
+
+  const edgeSvg = [
+    ...waitEdges.map((e) => {
+      const a = memberCoords.get(e.from);
+      const b = memberCoords.get(e.to);
+      if (!a || !b || (a.x === b.x && a.y === b.y)) return "";
+      return drawHiveEdge(a, b, { stroke: "var(--amber)", dash: "5 4", marker: "url(#arrow-amber)", arch: "over", width: 1.8, opacity: 0.92 });
+    }),
+    ...(showCoral ? sendEdges : []).map((e) => {
+      const a = memberCoords.get(e.from);
+      const b = memberCoords.get(e.to);
+      if (!a || !b || (a.x === b.x && a.y === b.y)) return "";
+      const sameRow = Math.abs(b.y - a.y) < 16;
+      return drawHiveEdge(a, b, { stroke: "var(--coral)", marker: "url(#arrow-coral)", arch: sameRow ? "mid" : "under", width: 2, opacity: 0.92 });
+    }),
+  ].join("");
+
+  return { vb, inner: `${defs}${groupHexes}${coordHex}${edgeSvg}`, activePost };
+}
+
+function estimatePillTextWidth(str) {
+  let w = 0;
+  for (const ch of String(str || "")) {
+    w += ch.charCodeAt(0) > 127 ? 11.2 : 6.7;
+  }
+  return Math.max(42, w);
+}
+
+function renderMentionsSvg(posts, curIdx) {
+  const members = getMembers();
+  const coord = members.find((m) => m.role === "coordinator") || { name: "coordinator", role: "coordinator" };
+  const workers = members.filter((m) => m.role !== "coordinator");
+  const allMembers = [coord, ...workers];
+  const memberSet = new Set(allMembers.map((m) => m.name));
+  const sliceEnd = curIdx >= 0 ? curIdx + 1 : posts.length;
+
+  // Aggregate direct @mentions/replyTo, @all broadcasts, unaddressed posts, and active members up to curIdx
+  const edgeWeights = new Map();
+  const allCounts = new Map();
+  const unaddressedSet = new Set();
+  const activeMembers = new Set();
+  const activePost = curIdx >= 0 && curIdx < posts.length ? posts[curIdx] : null;
+  const activeEdgeKeys = new Set();
+  const activeAllSender = activePost?.mentions?.all ? activePost.agent : null;
+
+  for (let i = 0; i < sliceEnd; i++) {
+    const p = posts[i];
+    const from = p.agent;
+    if (!from || !memberSet.has(from)) continue;
+    activeMembers.add(from);
+
+    const hasAll = Boolean(p.mentions?.all);
+    const directTargets = new Set();
+    const rawMembers = Array.isArray(p.mentions?.members) ? p.mentions.members : [];
+    const rawChannels = Array.isArray(p.mentions?.channels) ? p.mentions.channels : [];
+
+    for (const mn of rawMembers) {
+      if (mn !== from && memberSet.has(mn)) directTargets.add(mn);
+    }
+    if (directTargets.size === 0 && !hasAll && rawChannels.length === 0 && typeof p.text === "string") {
+      // Fallback regex parse for fixtures without pre-parsed mentions
+      const re = /(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,31})(?![A-Za-z0-9_-])/gi;
+      let match;
+      while ((match = re.exec(p.text)) !== null) {
+        const tok = match[1].toLowerCase();
+        if (tok !== "all" && tok !== from && memberSet.has(tok)) directTargets.add(tok);
+      }
+    }
+    if (p.replyTo != null) {
+      const parent = posts.find((x) => x.seq === p.replyTo);
+      if (parent?.agent && parent.agent !== from && memberSet.has(parent.agent)) directTargets.add(parent.agent);
+    }
+
+    if (hasAll) allCounts.set(from, (allCounts.get(from) || 0) + 1);
+    if (!hasAll && directTargets.size === 0 && rawChannels.length === 0 && p.replyTo == null) {
+      unaddressedSet.add(from);
+    }
+
+    for (const to of directTargets) {
+      activeMembers.add(to);
+      const key = `${from}->${to}`;
+      edgeWeights.set(key, (edgeWeights.get(key) || 0) + 1);
+      if (i === curIdx) activeEdgeKeys.add(key);
+    }
+  }
+
+  let visible = state.mentionsHideInactive ? allMembers.filter((m) => activeMembers.has(m.name)) : allMembers;
+  if (visible.length === 0) visible = allMembers;
+
+  // Circular ring layout (ALL nodes evenly on one ellipse, coordinator at 12 o'clock)
+  const n = visible.length;
+  const ringRx = Math.min(204, Math.max(146, n * 24 + 34));
+  const ringRy = Math.min(148, Math.max(114, n * 16 + 24));
+  const coords = new Map();
+  visible.forEach((m, i) => {
+    const angle = -Math.PI / 2 + (Math.PI * 2 * i) / Math.max(1, n);
+    const lbl = truncateText(m.name, 11);
+    const w = Math.round(28 + estimatePillTextWidth(lbl) + 12);
+    const h = 30;
+    coords.set(m.name, { x: ringRx * Math.cos(angle), y: ringRy * Math.sin(angle), w, h, lbl, m });
+  });
+
+  // Dynamic tight viewBox covering pills, dashed halos, and upper-right @all badges
+  let minX = -80, maxX = 80, minY = -40, maxY = 40;
+  for (const pos of coords.values()) {
+    minX = Math.min(minX, pos.x - pos.w / 2 - 12);
+    maxX = Math.max(maxX, pos.x + pos.w / 2 + 20);
+    minY = Math.min(minY, pos.y - pos.h / 2 - 20);
+    maxY = Math.max(maxY, pos.y + pos.h / 2 + 12);
+  }
+  const pad = 16;
+  const vb = `${(minX - pad).toFixed(0)} ${(minY - pad).toFixed(0)} ${(maxX - minX + pad * 2).toFixed(0)} ${(maxY - minY + pad * 2).toFixed(0)}`;
+
+  const showCoral = state.pbCursor != null || state.pbPlaying || (
+    activePost?.ts && (Date.now() - new Date(activePost.ts).getTime()) < 20000
+  );
+
+  const isDark = document.documentElement.dataset.theme === "dark" ||
+    (!document.documentElement.dataset.theme && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+  const edgeMuted = isDark ? "#6b7280" : "#9ca3af";
+  const pillBorder = isDark ? "#343944" : "#d9dde4";
+  const badgeBg = isDark ? "#23262e" : "#eef0f3";
+
+  const defs = `
+    <defs>
+      <marker id="m-arrow-gray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+        <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="${edgeMuted}"/>
+      </marker>
+      <marker id="m-arrow-coral" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="var(--coral)"/>
+      </marker>
+    </defs>`;
+
+  const pillOffset = (pos, ux, uy, extra = 0) => {
+    const hw = pos.w / 2 + extra;
+    const hh = pos.h / 2 + extra;
+    const tx = Math.abs(ux) > 1e-4 ? hw / Math.abs(ux) : Infinity;
+    const ty = Math.abs(uy) > 1e-4 ? hh / Math.abs(uy) : Infinity;
+    return Math.min(tx, ty);
+  };
+
+  const makeCurve = (from, to, { bend, stroke, width, dash = "", opacity = 0.85, marker, label = "" }) => {
+    const a = coords.get(from), b = coords.get(to);
+    if (!a || !b || from === to) return "";
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len, uy = dy / len;
+    const extraA = unaddressedSet.has(from) ? 4 : 1;
+    const extraB = (unaddressedSet.has(to) ? 5 : 2) + 2;
+    const sx = a.x + ux * pillOffset(a, ux, uy, extraA);
+    const sy = a.y + uy * pillOffset(a, ux, uy, extraA);
+    const ex = b.x - ux * pillOffset(b, -ux, -uy, extraB);
+    const ey = b.y - uy * pillOffset(b, -ux, -uy, extraB);
+    const nx = -uy, ny = ux;
+    const qx = (sx + ex) / 2 + nx * bend;
+    const qy = (sy + ey) / 2 + ny * bend;
+    const pathEl = `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${qx.toFixed(1)} ${qy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" ${dash ? `stroke-dasharray="${dash}"` : ""} opacity="${opacity}" marker-end="${marker}"/>`;
+    if (!label) return pathEl;
+    const mx = 0.25 * sx + 0.5 * qx + 0.25 * ex;
+    const my = 0.25 * sy + 0.5 * qy + 0.25 * ey;
+    return `${pathEl}<text x="${mx.toFixed(1)}" y="${(my + 3.2).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="600" fill="${stroke === "var(--coral)" ? "var(--coral)" : "var(--fg-1)"}" stroke="var(--bg-0)" stroke-width="3.6" paint-order="stroke">${esc(label)}</text>`;
+  };
+
+  // Optional @all broadcast dashed arrows (behind direct arrows)
+  const broadcastLinks = [];
+  if (state.mentionsExpandAll) {
+    for (const [sender, cnt] of allCounts.entries()) {
+      if (cnt <= 0 || !coords.has(sender)) continue;
+      const isHotAll = showCoral && activeAllSender === sender;
+      for (const target of visible) {
+        if (target.name === sender) continue;
+        // Skip duplicating if strong chord looks crowded; curve slightly opposite
+        const a = coords.get(sender), b = coords.get(target.name);
+        const mx0 = (a.x + b.x) / 2, my0 = (a.y + b.y) / 2;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const inward = dx * (-my0) - dy * (-mx0) >= 0 ? 1 : -1;
+        broadcastLinks.push(makeCurve(sender, target.name, {
+          bend: inward * 26,
+          stroke: isHotAll ? "var(--coral)" : edgeMuted,
+          width: isHotAll ? 1.5 : 1.1,
+          dash: "4 3",
+          opacity: isHotAll ? 0.88 : 0.42,
+          marker: isHotAll ? "url(#m-arrow-coral)" : "url(#m-arrow-gray)",
+        }));
+      }
+    }
+  }
+
+  // Direct weighted @mention / replyTo arrows
+  const directLinks = [];
+  for (const [key, cnt] of edgeWeights.entries()) {
+    const [from, to] = key.split("->");
+    if (!coords.has(from) || !coords.has(to)) continue;
+    const isBidi = edgeWeights.has(`${to}->${from}`);
+    const a = coords.get(from), b = coords.get(to);
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const mx0 = (a.x + b.x) / 2, my0 = (a.y + b.y) / 2;
+    const inward = dx * (-my0) - dy * (-mx0) >= 0 ? 1 : -1;
+    // Bidirectional pairs curve on exact opposite sides of their chord
+    const bend = isBidi ? 24 : inward * 14;
+    const isHot = showCoral && activeEdgeKeys.has(key);
+    directLinks.push(makeCurve(from, to, {
+      bend,
+      stroke: isHot ? "var(--coral)" : edgeMuted,
+      width: isHot ? Math.max(2.2, Math.min(3.4, 1.3 + (cnt - 1) * 0.65)) : Math.min(3.2, 1.2 + (cnt - 1) * 0.65),
+      opacity: isHot ? 0.96 : 0.78,
+      marker: isHot ? "url(#m-arrow-coral)" : "url(#m-arrow-gray)",
+      label: cnt >= 2 ? String(cnt) : "",
+    }));
+  }
+
+  // Horizontal rounded pill nodes matching Screenshot 5
+  const nodeSvg = visible.map((m) => {
+    const pos = coords.get(m.name);
+    const isCoord = m.role === "coordinator";
+    const retired = Boolean(m.killed);
+    const pal = beePalette(m.name, { isCoordinator: isCoord, silver: retired });
+    const hasHalo = unaddressedSet.has(m.name);
+    const allN = allCounts.get(m.name) || 0;
+    const x0 = pos.x - pos.w / 2;
+    const y0 = pos.y - pos.h / 2;
+    const beeX = x0 + 6;
+    const beeY = pos.y - 8.5;
+    const textX = beeX + 22;
+    const badgeW = allN >= 10 ? 34 : 30;
+    const badgeX = pos.x + pos.w / 2 - badgeW + 6;
+    const badgeY = y0 - 9;
+
+    return `
+      <g class="hive-bee-node" data-open-worker="${esc(m.name)}">
+        <title>@${esc(m.name)} (${esc(memberStateLabel(m))})</title>
+        ${hasHalo ? `<rect x="${(x0 - 4).toFixed(1)}" y="${(y0 - 4).toFixed(1)}" width="${(pos.w + 8).toFixed(1)}" height="${(pos.h + 8).toFixed(1)}" rx="19" fill="none" stroke="${edgeMuted}" stroke-width="1.2" stroke-dasharray="3 2.5" opacity="0.65"/>` : ""}
+        <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${pos.w}" height="${pos.h}" rx="15" fill="var(--bg-0)" stroke="${pillBorder}" stroke-width="1.2" opacity="${retired ? 0.72 : 1}"/>
+        ${beeGlyphElements(pal, { x: beeX.toFixed(1), y: beeY.toFixed(1), scale: 1.05, opacity: retired ? 0.52 : 1, isCoordinator: isCoord })}
+        <text x="${textX.toFixed(1)}" y="${(pos.y + 4).toFixed(1)}" font-size="11.2" font-weight="650" fill="${retired ? "var(--fg-2)" : "var(--fg-0)"}" ${retired ? 'text-decoration="line-through"' : ""}>${esc(pos.lbl)}</text>
+        ${allN > 0 ? `
+          <g>
+            <rect x="${badgeX.toFixed(1)}" y="${badgeY.toFixed(1)}" width="${badgeW}" height="15" rx="7.5" fill="${badgeBg}" stroke="${pillBorder}" stroke-width="0.9"/>
+            <text x="${(badgeX + badgeW / 2).toFixed(1)}" y="${(badgeY + 10.6).toFixed(1)}" text-anchor="middle" font-size="8.7" font-weight="650" fill="var(--fg-0)">@all ${allN}</text>
+          </g>` : ""}
+      </g>`;
+  }).join("");
+
+  return { vb, inner: `${defs}${broadcastLinks.join("")}${directLinks.join("")}${nodeSvg}`, activePost };
+}
+
+function exportGraphSvg() {
+  const svg = $("graph-svg");
+  if (!svg) return;
+  const clone = svg.cloneNode(true);
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  const cs = getComputedStyle(document.documentElement);
+  const bg = cs.getPropertyValue("--bg-0").trim() || "#ffffff";
+  clone.style.background = bg;
+  let markup = new XMLSerializer().serializeToString(clone);
+  // Inline CSS custom properties so exported SVG renders accurately outside the app
+  markup = markup.replace(/var\((--[a-z0-9-]+)\)/gi, (_, name) => cs.getPropertyValue(name).trim() || "#6b7280");
+  const blob = new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n${markup}`], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `swarm-${state.graphMode}-${Date.now()}.svg`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast("已导出 SVG");
+}
+
+function renderGraph() {
+  const svg = $("graph-svg");
+  const statsEl = $("graph-stats");
+  const capEl = $("graph-caption");
+  if (!svg) return;
+
+  const posts = getBoard();
+  const total = posts.length;
+  const curIdx = total === 0 ? -1 : (state.pbCursor == null ? total - 1 : Math.max(0, Math.min(total - 1, state.pbCursor)));
+
+  // Info stats: "<N> 条发言 over <duration>"
+  if (statsEl) {
+    let span = "";
+    if (total >= 2 && posts[0]?.ts && posts[total - 1]?.ts) {
+      const dt = new Date(posts[total - 1].ts).getTime() - new Date(posts[0].ts).getTime();
+      if (dt > 0) span = ` over ${fmtSpanDuration(dt)}`;
+    }
+    statsEl.innerHTML = `<strong>${total}</strong> 条发言${esc(span)}`;
+  }
+
+  updatePlaybackControls();
+
+  if (!state.swarm) {
+    svg.setAttribute("viewBox", "0 0 560 400");
+    setHtml(svg, `<text x="280" y="200" text-anchor="middle" font-size="13" fill="var(--fg-2)">未绑定蜂群</text>`);
+    capEl?.classList.add("hidden");
+    return;
+  }
+
+  const res = state.graphMode === "mentions" ? renderMentionsSvg(posts, curIdx) : renderHiveSvg(posts, curIdx);
+  svg.setAttribute("viewBox", res.vb);
+  setHtml(svg, res.inner);
+
+  if (capEl) {
+    if ((state.pbCursor != null || state.pbPlaying) && res.activePost) {
+      const p = res.activePost;
+      capEl.innerHTML = `<strong>#${esc(p.seq)} @${esc(p.agent)}</strong> · ${esc(truncateText(stripMarkdownPreview(p.text), 68))}`;
+      capEl.classList.remove("hidden");
+    } else {
+      capEl.classList.add("hidden");
+    }
+  }
+}
+
+/* ============================
+   UTILITY DRAWER & ARTIFACT MODAL
+   ============================ */
+function renderDrawer() {
+  const drawer = $("utility-drawer");
+  const scrim = $("drawer-scrim");
+  if (!drawer || !scrim) return;
+  drawer.classList.toggle("open", state.drawerOpen);
+  scrim.classList.toggle("open", state.drawerOpen);
+
+  document.querySelectorAll(".subtab-btn[data-dtab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.dtab === state.drawerTab);
+  });
+  $("drawer-pane-swarm")?.classList.toggle("hidden", state.drawerTab !== "swarm");
+  $("drawer-pane-artifacts")?.classList.toggle("hidden", state.drawerTab !== "artifacts");
+  $("drawer-pane-rules")?.classList.toggle("hidden", state.drawerTab !== "rules");
+
+  if (!state.drawerOpen) return;
+  if (state.drawerTab === "swarm") renderDrawerSwarmPane();
+  if (state.drawerTab === "artifacts") renderDrawerArtifactsPane();
+  if (state.drawerTab === "rules") updateRulesUi();
+}
+
+function renderDrawerSwarmPane(force = false) {
+  const pane = $("drawer-pane-swarm");
+  if (!pane) return;
+  if (!force && document.activeElement && pane.contains(document.activeElement) && ["INPUT", "SELECT"].includes(document.activeElement.tagName)) return;
+
+  const d = state.data || {};
+  const swarms = Array.isArray(d.swarms) ? d.swarms : [];
+  const fleet = Array.isArray(d.fleet) ? d.fleet : [];
+  const activeId = currentSwarmId();
+  const inactiveHistory = swarms.filter((sw) => {
+    const sid = sw.id || sw.swarmId;
+    return sid && sid !== activeId && (sw.workingCount || 0) === 0;
+  });
+  const cleanupConf = isConfirmed("cleanupHistory", "all");
+
+  const capVal = (typeof state.capDraft === "number" && Number.isFinite(state.capDraft))
+    ? state.capDraft
+    : (typeof state.capDraft === "string" && state.capDraft.trim() !== "" && Number.isFinite(Number(state.capDraft)))
+      ? Number(state.capDraft)
+      : extractCapNumber(d);
+  const tiers = Array.isArray(d.quotaTiers) && d.quotaTiers.length > 0 ? d.quotaTiers : ["plus", "pro100", "pro200", "pro500", "unlimited"];
+  const curTierId = typeof d.quotaTier === "string" ? d.quotaTier : (d.quotaTier?.id || "");
+
+  const fleetHtml = fleet.length > 0 ? fleet.map((f) => `
+    <div class="fleet-row">
+      <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+        <span class="dot sm ${f.state === "working" ? "working" : "live"}"></span>
+        <span class="truncate">@${esc(f.name || f.worker || "worker")}</span>
+        ${engineTag(f.engine, "worker")}
+      </div>
+      <span style="font-size:11px;color:var(--fg-2);flex-shrink:0;">${esc(f.swarmTitle || f.swarmId || "")}</span>
+    </div>`).join("") : `<div style="font-size:12px;color:var(--fg-2);">当前无活跃全局槽位</div>`;
+
+  const cleanupHtml = inactiveHistory.length > 0 ? `
+    <div class="d-section" style="padding-top:4px;border-top:1px solid var(--bd-1);">
+      <button type="button" class="btn sm ${cleanupConf ? "danger" : "quiet"}" data-cleanup-history style="align-self:flex-start;">
+        ${cleanupConf ? `确认清理 ${inactiveHistory.length} 个已结束缓存?` : `清理已结束历史缓存 (${inactiveHistory.length})`}
+      </button>
+    </div>` : "";
+
+  setHtml(pane, `
+    <div class="d-section">
+      <div class="d-label"><span>并发与配额</span><span style="font-weight:400;">已占 ${d.slots?.used ?? d.slots?.active ?? 0}/${d.maxConcurrent ?? capVal}</span></div>
+      <div class="row-inline" style="justify-content:space-between;">
+        <span style="font-size:12px;color:var(--fg-1);">并发上限 (1–64)</span>
+        <div class="row-inline">
+          <div class="stepper">
+            <button type="button" data-cap-step="-1" aria-label="减少">−</button>
+            <input id="input-cap" type="number" min="1" max="64" value="${esc(capVal)}" />
+            <button type="button" data-cap-step="1" aria-label="增加">+</button>
+          </div>
+          <button type="button" class="btn sm primary" data-cap-save>保存</button>
+          <button type="button" class="btn sm quiet" data-cap-reset>默认</button>
+        </div>
+      </div>
+      <div class="row-inline" style="justify-content:space-between;">
+        <span style="font-size:12px;color:var(--fg-1);">配额档位</span>
+        <select id="select-tier" class="select-sm">
+          ${tiers.map((t) => {
+            const id = typeof t === "string" ? t : (t.id || t.name);
+            const label = typeof t === "string" ? t : (t.label || t.name || id);
+            return `<option value="${esc(id)}" ${id === curTierId ? "selected" : ""}>${esc(label)}</option>`;
+          }).join("")}
+        </select>
+      </div>
+    </div>
+    <div class="d-section"><div class="d-label"><span>全局活跃槽位 (${fleet.length})</span></div>${fleetHtml}</div>
+    ${cleanupHtml}
+  `);
+}
+
+function renderDrawerArtifactsPane() {
+  const pane = $("drawer-pane-artifacts");
+  if (!pane) return;
+  const artifacts = Array.isArray(state.swarm?.artifacts) ? state.swarm.artifacts : [];
+  if (artifacts.length === 0) {
+    setHtml(pane, `<div class="empty-state" style="padding:32px 12px;"><div class="empty-sub">当前蜂群暂无共享产物</div></div>`);
+    return;
+  }
+  setHtml(pane, `
+    <div class="d-section">
+      <div class="d-label"><span>共享产物 (${artifacts.length})</span></div>
+      ${artifacts.map((a) => `
+        <button type="button" class="art-row" data-open-artifact="${esc(a.id)}">
+          <span style="color:var(--fg-2);flex-shrink:0;">📄</span>
+          <span class="art-row-main">
+            <span class="art-row-title">${esc(a.title || a.id)}</span>
+            <span class="art-row-meta mono">${esc(a.uri || a.id)}</span>
+          </span>
+          <span class="art-row-meta">${esc(fmtBytes(a.bytes))}</span>
+        </button>`).join("")}
+    </div>
+  `);
+}
+
+function updateRulesUi() {
+  const ed = $("rules-editor");
+  const bytesEl = $("rules-bytes");
+  const statusEl = $("rules-status");
+  const resetBtn = $("btn-rules-reset");
+  const saveBtn = $("btn-rules-save");
+  const val = ed ? ed.value : state.rules.content;
+  if (bytesEl) bytesEl.textContent = fmtBytes(new TextEncoder().encode(val).length);
+  if (statusEl) statusEl.textContent = state.rules.loading ? "加载规则中..." : (state.rules.status || (state.rules.dirty ? "有未保存更改" : ""));
+  if (resetBtn) {
+    resetBtn.textContent = isConfirmed("resetRules", "rules") ? "确认重置" : "重置";
+    resetBtn.disabled = state.rules.saving;
+  }
+  if (saveBtn) {
+    saveBtn.disabled = state.rules.saving;
+    saveBtn.textContent = state.rules.saving ? "保存中..." : "保存规则";
+  }
+}
+
+function renderArtifactModal() {
+  const wrap = $("artifact-modal");
+  if (!wrap) return;
+  if (!state.artifactModal.open) { wrap.classList.add("hidden"); return; }
+  wrap.classList.remove("hidden");
+
+  const { id, loading, error, data, mode } = state.artifactModal;
+  const titleEl = $("art-modal-title");
+  const metaEl = $("art-modal-meta");
+  const bodyEl = $("art-modal-body");
+  if (titleEl) titleEl.textContent = data?.title || id || "产物";
+  if (metaEl) {
+    const bits = [];
+    if (data?.uri || id) bits.push(`<span class="mono">${esc(data?.uri || `artifact://${id}`)}</span>`);
+    if (data?.author) bits.push(`<span>@${esc(data.author)}</span>`);
+    if (data?.bytes != null) bits.push(`<span>${fmtBytes(data.bytes)}</span>`);
+    if (data?.lines != null) bits.push(`<span>${data.lines} 行</span>`);
+    metaEl.innerHTML = bits.join(" · ");
+  }
+  document.querySelectorAll("[data-art-mode]").forEach((b) => b.classList.toggle("active", b.dataset.artMode === mode));
+  if (loading) return setHtml(bodyEl, `<div class="empty-state"><div class="empty-sub">读取产物中...</div></div>`);
+  if (error) return setHtml(bodyEl, `<div class="ins-banner danger">${esc(error)}</div>`);
+  const content = String(data?.content ?? "");
+  setHtml(bodyEl, mode === "raw" ? `<pre class="code-box" style="max-height:none;">${esc(content)}</pre>` : renderMarkdown(content));
+}
+
+function renderDynamic() {
+  renderHeader();
+  if (state.view === "overview") renderOverview();
+  if (state.view === "board") {
+    renderBoardControls();
+    renderBoardFeed();
+    renderThreadDrawer();
+    syncBoardComposerInput();
+    syncThreadComposerInput();
+  }
+  if (state.view === "members") {
+    renderMembers();
+    renderWorkerInspectorHeader();
+    renderWorkerInspectorBody();
+    syncWorkerComposerInput();
+  }
+  if (state.view === "graph") renderGraph();
+  if (state.drawerOpen) renderDrawer();
+}
+
+const render = () => renderDynamic();
+
+function autoResizeTextarea(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(112, Math.max(22, el.scrollHeight))}px`;
+}
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(String(text ?? "")); showToast("已复制到剪贴板"); }
+  catch { showToast("复制失败", true); }
+}
+
+/* ============================
+   Event Delegation
+   ============================ */
+document.addEventListener("click", (e) => {
+  const target = e.target;
+  if (!(target instanceof Element)) return;
+
+  const viewBtn = target.closest("[data-view]");
+  if (viewBtn) return setView(viewBtn.dataset.view);
+
+  const openW = target.closest("[data-open-worker]");
+  if (openW) return openWorker(openW.dataset.openWorker);
+
+  const openArt = target.closest("[data-open-artifact]");
+  if (openArt) return void openArtifactPreview(openArt.dataset.openArtifact);
+
+  const jumpPost = target.closest("[data-jump-post]");
+  if (jumpPost) {
+    state.selectedChannel = jumpPost.dataset.jumpCh || "all";
+    setView("board");
+    const seq = Number(jumpPost.dataset.jumpPost);
+    setTimeout(() => document.querySelector(`[data-msg-seq="${seq}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
+    return;
+  }
+
+  if (target.closest("[data-toggle-progress]")) {
+    state.progressOpen = !state.progressOpen;
+    return renderOverview();
+  }
+  const toggleWs = target.closest("[data-toggle-ws]");
+  if (toggleWs) {
+    const wid = toggleWs.dataset.toggleWs;
+    state.expandedWorkstreams.has(wid) ? state.expandedWorkstreams.delete(wid) : state.expandedWorkstreams.add(wid);
+    return renderOverview();
+  }
+  const tlDot = target.closest("[data-tl-idx]");
+  if (tlDot) {
+    state.timelineIdx = Number(tlDot.dataset.tlIdx);
+    return renderOverview();
+  }
+  if (target.closest("[data-tl-toggle-compare]")) {
+    state.timelineCompare = !state.timelineCompare;
+    return renderOverview();
+  }
+
+  const toggleMsg = target.closest("[data-toggle-msg]");
+  if (toggleMsg && !target.closest("a, button")) {
+    const seq = Number(toggleMsg.dataset.toggleMsg);
+    state.expandedMsgs.has(seq) ? state.expandedMsgs.delete(seq) : state.expandedMsgs.add(seq);
+    return renderBoardFeed();
+  }
+
+  if (target.closest("[data-toggle-retired]")) {
+    state.showRetiredMembers = !state.showRetiredMembers;
+    return renderMembers();
+  }
+
+  const openDr = target.closest("[data-open-drawer]");
+  if (openDr) return openDrawer(openDr.dataset.openDrawer);
+
+  const selCh = target.closest("[data-select-ch]");
+  if (selCh) return selectChannel(selCh.dataset.selectCh);
+
+  if (target.closest("[data-toggle-ch-create]")) {
+    state.createChOpen = !state.createChOpen;
+    renderBoardControls();
+    if (state.createChOpen) setTimeout(() => $("input-ch-name")?.focus(), 20);
+    return;
+  }
+
+  const openTh = target.closest("[data-open-thread]");
+  if (openTh) return openThread(openTh.dataset.openThread, { focusReply: Boolean(openTh.dataset.focusReply) });
+
+  const wtab = target.closest("[data-wtab]");
+  if (wtab) {
+    state.workerTab = wtab.dataset.wtab;
+    renderWorkerInspectorHeader();
+    renderWorkerInspectorBody();
+    if (state.workerTab === "git" || !state.workerDetail) {
+      void loadWorkerDetail({ silent: Boolean(state.workerDetail), includeGit: state.workerTab === "git" });
+    }
+    return;
+  }
+
+  const stepBtn = target.closest("[data-toggle-step]");
+  if (stepBtn) {
+    const k = stepBtn.dataset.toggleStep;
+    state.expandedSteps.has(k) ? state.expandedSteps.delete(k) : state.expandedSteps.add(k);
+    return renderWorkerInspectorBody();
+  }
+
+  const wRaw = target.closest("[data-worker-raw]");
+  if (wRaw) { state.workerRaw = wRaw.dataset.workerRaw === "1"; return renderWorkerInspectorBody(); }
+  if (target.closest("[data-copy-output]")) return void copyText(extractFinalOutput(state.workerDetail));
+
+  const intBtn = target.closest("[data-interrupt-worker]");
+  if (intBtn) return void workerAction("interrupt", intBtn.dataset.interruptWorker);
+  const killBtn = target.closest("[data-kill-worker]");
+  if (killBtn) return void workerAction("kill", killBtn.dataset.killWorker);
+
+  const gmode = target.closest("[data-gmode]");
+  if (gmode) {
+    state.graphMode = gmode.dataset.gmode;
+    return renderGraph();
+  }
+
+  const dtab = target.closest("[data-dtab]");
+  if (dtab) {
+    state.drawerTab = dtab.dataset.dtab;
+    renderDrawer();
+    if (state.drawerTab === "rules" && !state.rules.loaded) void loadRules({ silent: false });
+    return;
+  }
+
+  if (target.closest("[data-cleanup-history]")) return void cleanupInactiveSwarms();
+
+  const capStep = target.closest("[data-cap-step]");
+  if (capStep) {
+    const delta = Number(capStep.dataset.capStep);
+    const cur = Number.isFinite(Number(state.capDraft)) && String(state.capDraft ?? "").trim() !== ""
+      ? Number(state.capDraft) : extractCapNumber(state.data);
+    state.capDraft = Math.max(1, Math.min(64, cur + delta));
+    state.capEditing = true;
+    const inp = $("input-cap");
+    if (inp) inp.value = String(state.capDraft);
+    return;
+  }
+  if (target.closest("[data-cap-save]")) return void saveConcurrency(false);
+  if (target.closest("[data-cap-reset]")) return void saveConcurrency(true);
+
+  const tpl = target.closest("[data-rule-tpl]");
+  if (tpl) {
+    const snippet = RULE_TEMPLATES[tpl.dataset.ruleTpl];
+    const ed = $("rules-editor");
+    if (snippet && ed) {
+      const cur = ed.value.trim();
+      ed.value = cur ? `${cur}\n\n${snippet}` : snippet;
+      state.rules.content = ed.value;
+      state.rules.dirty = true;
+      updateRulesUi();
+      ed.focus();
+    }
+    return;
+  }
+
+  const artMode = target.closest("[data-art-mode]");
+  if (artMode) { state.artifactModal.mode = artMode.dataset.artMode; return renderArtifactModal(); }
+  if (target === $("artifact-modal")) closeArtifactModal();
+});
+
+document.addEventListener("change", (e) => {
+  const target = e.target;
+  if (!(target instanceof HTMLSelectElement)) return;
+  if (target.dataset.workerModel) {
+    const name = target.dataset.workerModel;
+    const m = findMember(name);
+    const models = getModelsForEngine(m?.engine);
+    const picked = models.find((x) => x.id === target.value);
+    const effort = picked?.efforts?.includes(m?.effort) ? m.effort : (picked?.defaultEffort || "medium");
+    void workerAction("model", name, { model: target.value, effort });
+  } else if (target.dataset.workerEffort) {
+    const name = target.dataset.workerEffort;
+    const m = findMember(name);
+    void workerAction("model", name, { model: m?.resolvedModel || m?.model, effort: target.value });
+  } else if (target.id === "select-tier") {
+    void changeTier(target.value);
+  } else if (target.id === "pb-pacing") {
+    state.pbPacing = target.value;
+  } else if (target.id === "pb-speed") {
+    state.pbSpeed = Number(target.value) || 1;
+  }
+});
+
+// Overview timeline scrubber: click or drag anywhere along the track
+let tlScrubbing = false;
+function scrubTimelineAt(clientX) {
+  const scrubber = document.querySelector(".tl-scrubber");
+  if (!scrubber) return;
+  const tlItems = getTimelineItems();
+  if (tlItems.length < 2) return;
+  const rect = scrubber.getBoundingClientRect();
+  if (!rect.width) return;
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  const nextIdx = Math.round(ratio * (tlItems.length - 1));
+  const curIdx = state.timelineIdx == null ? tlItems.length - 1 : Math.max(0, Math.min(tlItems.length - 1, state.timelineIdx));
+  if (nextIdx !== curIdx) {
+    state.timelineIdx = nextIdx;
+    renderOverview();
+  }
+}
+document.addEventListener("pointerdown", (e) => {
+  const target = e.target;
+  if (!(target instanceof Element)) return;
+  const scrubber = target.closest(".tl-scrubber");
+  if (!scrubber) return;
+  if (e.button !== 0 && e.pointerType === "mouse") return;
+  tlScrubbing = true;
+  e.preventDefault();
+  scrubTimelineAt(e.clientX);
+});
+window.addEventListener("pointermove", (e) => {
+  if (!tlScrubbing) return;
+  scrubTimelineAt(e.clientX);
+});
+for (const evName of ["pointerup", "pointercancel"]) {
+  window.addEventListener(evName, () => {
+    tlScrubbing = false;
+    if (pbScrubbing) {
+      pbScrubbing = false;
+      updatePlaybackControls();
+    }
+  });
+}
+
+document.addEventListener("input", (e) => {
+  const target = e.target;
+  if (target.id === "input-cap") { state.capEditing = true; state.capDraft = target.value; }
+});
+
+// Header buttons
+$("btn-live")?.addEventListener("click", () => {
+  state.autoRefresh = !state.autoRefresh;
+  renderHeader();
+  if (state.autoRefresh) void refreshState({ silent: true });
+  else clearTimeout(timers.poll);
+});
+$("btn-drawer")?.addEventListener("click", () => (state.drawerOpen ? closeDrawer() : openDrawer()));
+$("btn-drawer-refresh")?.addEventListener("click", () => void refreshState({ silent: false }));
+$("btn-drawer-close")?.addEventListener("click", closeDrawer);
+$("drawer-scrim")?.addEventListener("click", closeDrawer);
+
+// Board controls
+$("board-search")?.addEventListener("input", (e) => { state.boardQuery = e.target.value; renderBoardFeed(); });
+$("btn-board-filter")?.addEventListener("click", () => {
+  state.boardFilterOpen = !state.boardFilterOpen;
+  renderBoardControls();
+});
+$("board-ch-chip")?.addEventListener("click", () => {
+  const chs = getChannels().filter((c) => !c.archived);
+  if (chs.length <= 1) { state.boardFilterOpen = !state.boardFilterOpen; renderBoardControls(); return; }
+  const idx = chs.findIndex((c) => c.name === state.composerChannel);
+  state.composerChannel = chs[(idx + 1) % chs.length].name;
+  syncBoardComposerInput();
+});
+$("btn-cancel-ch")?.addEventListener("click", () => { state.createChOpen = false; renderBoardControls(); });
+$("btn-submit-ch")?.addEventListener("click", () => void createChannel());
+for (const id of ["input-ch-name", "input-ch-topic"]) {
+  $(id)?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); void createChannel(); }
+    else if (e.key === "Escape") { state.createChOpen = false; renderBoardControls(); }
+  });
+}
+$("board-feed")?.addEventListener("scroll", () => {
+  const feed = $("board-feed");
+  if (!feed) return;
+  state.boardAtBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 96;
+  updateJumpLatestBtn();
+});
+$("btn-jump-latest")?.addEventListener("click", () => {
+  const feed = $("board-feed");
+  if (feed) {
+    feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
+    state.boardAtBottom = true;
+    updateJumpLatestBtn();
+  }
+});
+
+// Composers
+$("board-composer-input")?.addEventListener("input", (e) => {
+  state.channelDrafts.set(state.composerChannel || "main", e.target.value);
+  autoResizeTextarea(e.target);
+});
+$("board-composer-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void sendBoardMessage(); }
+});
+$("board-silent-btn")?.addEventListener("click", () => {
+  const ch = state.composerChannel || "main";
+  state.channelSilent.set(ch, !state.channelSilent.get(ch));
+  syncBoardComposerInput();
+});
+$("board-send-btn")?.addEventListener("click", () => void sendBoardMessage());
+
+// Thread drawer
+$("btn-thread-close")?.addEventListener("click", closeThread);
+$("btn-thread-back")?.addEventListener("click", closeThread);
+$("thread-composer-input")?.addEventListener("input", (e) => {
+  if (state.openThreadRoot != null) state.threadDrafts.set(state.openThreadRoot, e.target.value);
+  autoResizeTextarea(e.target);
+});
+$("thread-composer-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void sendThreadReply(); }
+});
+$("thread-silent-btn")?.addEventListener("click", () => {
+  if (state.openThreadRoot == null) return;
+  state.threadSilent.set(state.openThreadRoot, !state.threadSilent.get(state.openThreadRoot));
+  syncThreadComposerInput();
+});
+$("thread-send-btn")?.addEventListener("click", () => void sendThreadReply());
+
+// Members & inspector
+$("members-search")?.addEventListener("input", (e) => { state.membersQuery = e.target.value; renderMembers(); });
+$("btn-inspector-close")?.addEventListener("click", closeInspector);
+$("btn-inspector-back")?.addEventListener("click", closeInspector);
+$("worker-composer-input")?.addEventListener("input", (e) => {
+  if (state.selectedWorker) state.workerDrafts.set(state.selectedWorker, e.target.value);
+  autoResizeTextarea(e.target);
+});
+$("worker-composer-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); void sendWorkerFollowup(); }
+});
+$("worker-send-btn")?.addEventListener("click", () => void sendWorkerFollowup());
+
+// Graph playback controls
+$("pb-start")?.addEventListener("click", () => {
+  stopPlayback({ updateUi: false });
+  if (getBoard().length > 0) { state.pbCursor = 0; renderGraph(); }
+});
+$("pb-prev")?.addEventListener("click", () => {
+  stopPlayback({ updateUi: false });
+  const len = getBoard().length;
+  if (len === 0) return;
+  const cur = state.pbCursor == null ? len - 1 : state.pbCursor;
+  state.pbCursor = Math.max(0, cur - 1);
+  renderGraph();
+});
+$("pb-play")?.addEventListener("click", togglePlayback);
+$("pb-next")?.addEventListener("click", () => {
+  stopPlayback({ updateUi: false });
+  const len = getBoard().length;
+  if (len === 0) return;
+  const cur = state.pbCursor == null ? len - 1 : state.pbCursor;
+  state.pbCursor = cur + 1 >= len ? null : cur + 1;
+  renderGraph();
+});
+function scrubPbRangeAt(clientX, rangeEl = $("pb-range")) {
+  if (!rangeEl) return;
+  const len = getBoard().length;
+  if (len === 0) {
+    state.pbCursor = null;
+    rangeEl.style.setProperty("--pb-pct", "100%");
+    return;
+  }
+  const rect = rangeEl.getBoundingClientRect();
+  if (!rect.width) return;
+  const pad = 6;
+  const usable = Math.max(1, rect.width - pad * 2);
+  const ratio = Math.max(0, Math.min(1, (clientX - (rect.left + pad)) / usable));
+  const clamped = len <= 1 ? 0 : Math.round(ratio * (len - 1));
+  state.pbCursor = clamped >= len - 1 ? null : clamped;
+  const pct = len <= 1 ? 100 : (clamped / (len - 1)) * 100;
+  rangeEl.value = String(clamped);
+  rangeEl.style.setProperty("--pb-pct", `${pct.toFixed(2)}%`);
+  renderGraph();
+}
+$("pb-range")?.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 && e.pointerType === "mouse") return;
+  if (getBoard().length === 0) return;
+  e.preventDefault();
+  pbScrubbing = true;
+  stopPlayback({ updateUi: false });
+  try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch {}
+  scrubPbRangeAt(e.clientX, e.currentTarget);
+});
+$("pb-range")?.addEventListener("pointermove", (e) => {
+  if (!pbScrubbing) return;
+  scrubPbRangeAt(e.clientX, e.currentTarget);
+});
+function onPbRangeUpdate(e) {
+  const val = Number(e.target.value);
+  stopPlayback({ updateUi: false });
+  const len = getBoard().length;
+  if (len === 0) {
+    state.pbCursor = null;
+    e.target.style.setProperty("--pb-pct", "100%");
+    return;
+  }
+  const clamped = Math.max(0, Math.min(len - 1, Math.round(val)));
+  state.pbCursor = clamped >= len - 1 ? null : clamped;
+  const pct = len <= 1 ? 100 : (clamped / (len - 1)) * 100;
+  e.target.style.setProperty("--pb-pct", `${pct.toFixed(2)}%`);
+  renderGraph();
+}
+$("pb-range")?.addEventListener("input", onPbRangeUpdate);
+$("pb-range")?.addEventListener("change", onPbRangeUpdate);
+$("pb-live")?.addEventListener("click", () => {
+  stopPlayback({ updateUi: false });
+  state.pbCursor = null;
+  renderGraph();
+});
+$("toggle-hide-inactive")?.addEventListener("click", () => {
+  state.mentionsHideInactive = !state.mentionsHideInactive;
+  renderGraph();
+});
+$("toggle-expand-all")?.addEventListener("click", () => {
+  state.mentionsExpandAll = !state.mentionsExpandAll;
+  renderGraph();
+});
+$("btn-export-svg")?.addEventListener("click", exportGraphSvg);
+
+// Rules editor
+$("rules-editor")?.addEventListener("input", (e) => {
+  state.rules.content = e.target.value;
+  state.rules.dirty = e.target.value !== state.rules.savedContent;
+  updateRulesUi();
+});
+$("rules-editor")?.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); void saveRules(); }
+});
+$("btn-rules-save")?.addEventListener("click", () => void saveRules());
+$("btn-rules-reload")?.addEventListener("click", () => { state.rules.dirty = false; void loadRules({ silent: false }); });
+$("btn-rules-reset")?.addEventListener("click", () => void resetRules());
+
+// Artifact modal
+$("btn-art-close")?.addEventListener("click", closeArtifactModal);
+$("btn-art-copy")?.addEventListener("click", () => void copyText(state.artifactModal.data?.content || ""));
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (state.artifactModal.open) return closeArtifactModal();
+    if (state.drawerOpen) return closeDrawer();
+    if (state.openThreadRoot != null) return closeThread();
+    if (state.inspectorOpen) return closeInspector();
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(timers.poll);
+  if (!document.hidden && state.autoRefresh && state.connected && state.canCallServer) void refreshState({ silent: true });
+});
+
+/* ============================
+   Boot MCP App
+   ============================ */
+async function closeInst(inst) {
+  if (!inst) return;
+  try { await inst.close?.(); } catch {}
+}
+
+async function boot() {
+  if (state.connecting) return;
+  state.connecting = true;
+  render();
+  const gen = ++seqs.connect;
+  await closeInst(app);
+  app = null;
+
+  const inst = new App({ name: "Swarm²", version: "1.0.0" }, {});
+  inst.ontoolinput = ({ arguments: args }) => {
+    if (gen !== seqs.connect) return;
+    const nextCtx = typeof args?.contextId === "string" && args.contextId.trim() ? args.contextId.trim() : null;
+    const nextSwarm = typeof args?.swarmId === "string" && args.swarmId.trim() ? args.swarmId.trim() : null;
+    state.contextId = nextCtx;
+    state.explicitSwarmId = nextSwarm;
+    if (!nextCtx && !nextSwarm) {
+      state.swarm = null;
+      state.selectedWorker = null;
+      state.inspectorOpen = false;
+      state.openThreadRoot = null;
+      state.threadData = null;
+    }
+    seqs.state++;
+  };
+  inst.ontoolresult = (result) => {
+    if (gen !== seqs.connect) return;
+    if (result?.isError) {
+      state.error = result?.content?.[0]?.text || "Tool call failed";
+      render();
+      return schedulePoll();
+    }
+    const sc = result?.structuredContent;
+    if (sc) {
+      seqs.state++;
+      ingestState(sc);
+      render();
+      schedulePoll();
+    } else if (state.canCallServer) {
+      void refreshState({ silent: true });
+    }
+  };
+  inst.onhostcontextchanged = (ctx) => {
+    if (gen === seqs.connect) applyHostContext(ctx);
+  };
+
+  let timeoutId = null;
+  try {
+    await Promise.race([
+      inst.connect(),
+      new Promise((_, reject) => { timeoutId = setTimeout(() => reject(new Error("MCP App 初始化超时")), 8000); }),
+    ]);
+    if (gen !== seqs.connect) return closeInst(inst);
+    app = inst;
+    state.connected = true;
+    state.canCallServer = Boolean(app.getHostCapabilities?.()?.serverTools ?? true);
+    applyHostContext(app.getHostContext?.());
+    if (!state.data && state.canCallServer) await refreshState({ silent: true });
+    else render();
+    schedulePoll();
+  } catch (err) {
+    await closeInst(inst);
+    if (gen === seqs.connect) {
+      state.connected = false;
+      state.error = err instanceof Error ? err.message : String(err);
+      app = null;
+      render();
+    }
+  } finally {
+    clearTimeout(timeoutId);
+    if (gen === seqs.connect) state.connecting = false;
+  }
+}
+
+void boot();

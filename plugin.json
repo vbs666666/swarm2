@@ -1,0 +1,12 @@
+{
+  "name": "swarm2",
+  "displayName": "Swarm²",
+  "version": "1.0.0",
+  "description": "Lightweight dual-engine (Codex + DeepSeek Harness) multi-agent swarm orchestration with Feishu-style multi-channel & sub-topic board, orthogonal permissions, shared-workspace ownedPaths locking, shared artifacts, all_done wait, and an Antigravity-native Swarm UI.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Init a Swarm² session with Codex for core architecture and DSH for deterministic tests, using ownedPaths in the shared workspace",
+    "Create specialty channels and sub-topic threads so workers collaborate without waking the coordinator until all_done",
+    "Let a Codex worker with canSpawn=true delegate deterministic read-only scans and unit tests to DSH helpers"
+  ]
+}

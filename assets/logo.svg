@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="s2g" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="s2a" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <!-- Crisp rounded container with generous ~10% margin -->
+  <rect x="14" y="14" width="100" height="100" rx="26" fill="url(#s2g)"/>
+  <!-- Subtle intersecting node rings representing parallel Codex + DSH collaboration -->
+  <circle cx="51" cy="64" r="19" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-opacity="0.95"/>
+  <circle cx="77" cy="64" r="19" fill="none" stroke="url(#s2a)" stroke-width="5.5" stroke-opacity="0.95"/>
+  <circle cx="51" cy="64" r="5" fill="#FFFFFF"/>
+  <circle cx="77" cy="64" r="5" fill="#E0F2FE"/>
+  <!-- Superscript 2 badge -->
+  <path d="M90 36c0-4 3.2-6.5 7.4-6.5 4 0 6.8 2.2 6.8 5.6 0 2.9-1.8 4.8-5.1 7l-3.2 2.1h8.8v3.9H89.5v-3.2l6.6-4.5c2.1-1.4 3.1-2.5 3.1-4 0-1.4-1-2.3-2.5-2.3-1.6 0-2.6 1-2.7 2.6L90 36z" fill="#FFFFFF"/>
+</svg>
