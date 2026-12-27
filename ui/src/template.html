@@ -2123,16 +2123,38 @@
     padding: 4px 12px 2px;
     overflow: hidden;
   }
+  .graph-canvas-wrap.scroll-mode {
+    justify-content: flex-start;
+    align-items: center;
+    overflow-y: auto;
+    overflow-x: auto;
+    overscroll-behavior: contain;
+    padding: 12px 12px 24px;
+  }
   .graph-svg {
     flex: 1;
     min-height: 0;
     width: 100%;
-    max-width: 760px;
+    max-width: 100%;
     display: block;
     user-select: none;
   }
+  .graph-svg.scroll-mode {
+    flex: none;
+    max-width: none;
+    margin: auto 0;
+  }
   .hive-bee-node { cursor: pointer; }
   .hive-bee-node:hover .hive-node-ring { opacity: 0.45; }
+
+  #graph-svg .mentions-edge,
+  #graph-svg .mentions-node {
+    transition: opacity 120ms ease;
+  }
+  #graph-svg.mentions-has-hover .mentions-edge { opacity: 0.05 !important; }
+  #graph-svg.mentions-has-hover .mentions-edge.hl { opacity: 1 !important; }
+  #graph-svg.mentions-has-hover .mentions-node { opacity: 0.24 !important; }
+  #graph-svg.mentions-has-hover .mentions-node.hl { opacity: 1 !important; }
 
   .graph-playback-caption {
     flex-shrink: 0;
@@ -2678,7 +2700,7 @@
         </div>
       </div>
 
-      <div class="graph-canvas-wrap">
+      <div class="graph-canvas-wrap scroll-y" id="graph-canvas-wrap">
         <svg id="graph-svg" class="graph-svg" viewBox="0 0 560 480" role="img" aria-label="蜂群关系图"></svg>
         <div id="graph-caption" class="graph-playback-caption hidden"></div>
       </div>

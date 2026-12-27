@@ -280,8 +280,10 @@ const state = {
 
   // Graph & Replay
   graphMode: "hive", // "hive" | "mentions"
-  mentionsHideInactive: false,
+  mentionsHideInactive: null, // null = auto (hide inactive on large swarms > 20)
   mentionsExpandAll: false,
+  mentionsLastStats: null, // { shown, total, hidden }
+  graphBaseVb: null, // { x, y, w, h }
   pbCursor: null, // null = live head, integer = 0..posts.length-1
   pbPlaying: false,
   pbPacing: "even", // "even" | "real"
@@ -333,14 +335,15 @@ function setHtml(el, html) {
   el.innerHTML = html;
 }
 
-function showToast(msg, isError = false) {
+function showToast(msg, isError = false, durationMs = null) {
   const el = $("toast");
   if (!el) return;
   el.textContent = String(msg || "");
   el.classList.toggle("error", Boolean(isError));
   el.classList.remove("hidden");
   clearTimeout(timers.toast);
-  timers.toast = setTimeout(() => el.classList.add("hidden"), isError ? 3600 : 2200);
+  const ms = durationMs != null ? durationMs : (isError ? 3600 : 2200);
+  timers.toast = setTimeout(() => el.classList.add("hidden"), ms);
 }
 
 function setConfirm(kind, id) {
@@ -999,6 +1002,10 @@ function ingestState(data) {
   if (prevSwarmId !== nextSwarmId) {
     state.timelineIdx = null;
     state.pbCursor = null;
+    state.mentionsHideInactive = null;
+    state.mentionsLastStats = null;
+    const wrap = $("graph-canvas-wrap");
+    if (wrap) wrap.scrollTop = 0;
     stopPlayback();
     state.expandedMsgs.clear();
     state.expandedWorkstreams.clear();
@@ -1579,19 +1586,25 @@ function updatePlaybackControls() {
 
   // Switch between 1-row Hive bar and 2-row Mentions bar (matching Screenshot 5)
   const isMentions = state.graphMode === "mentions";
+  const hideEffective = state.mentionsHideInactive !== null
+    ? Boolean(state.mentionsHideInactive)
+    : Boolean(state.mentionsLastStats && state.mentionsLastStats.total > 20 && state.mentionsLastStats.shown < state.mentionsLastStats.total);
   $("toggle-hide-inactive")?.classList.toggle("hidden", !isMentions);
-  $("toggle-hide-inactive")?.setAttribute("aria-checked", String(Boolean(state.mentionsHideInactive)));
+  $("toggle-hide-inactive")?.setAttribute("aria-checked", String(hideEffective));
   $("graph-mentions-subrow")?.classList.toggle("hidden", !isMentions);
   $("toggle-expand-all")?.setAttribute("aria-checked", String(Boolean(state.mentionsExpandAll)));
   $("legend-hive")?.classList.toggle("hidden", isMentions);
   $("legend-mentions")?.classList.toggle("hidden", !isMentions);
 
   const optsEl = $("graph-mentions-opts");
+  const exportBtn = $("btn-export-svg");
   const targetHost = isMentions ? $("graph-mentions-subrow") : $("graph-hive-opts");
   if (optsEl && targetHost && optsEl.parentElement !== targetHost) {
-    const exportBtn = $("btn-export-svg");
-    if (isMentions && exportBtn) targetHost.insertBefore(optsEl, exportBtn);
+    if (isMentions && exportBtn && exportBtn.parentElement === targetHost) targetHost.insertBefore(optsEl, exportBtn);
     else targetHost.appendChild(optsEl);
+  }
+  if (exportBtn && targetHost && exportBtn.parentElement !== targetHost) {
+    targetHost.appendChild(exportBtn);
   }
 }
 
@@ -2890,6 +2903,48 @@ function estimatePillTextWidth(str) {
   return Math.max(42, w);
 }
 
+function parseVbString(vbStr) {
+  const parts = String(vbStr || "").trim().split(/\s+/).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n)) || parts[2] <= 0 || parts[3] <= 0) {
+    return { x: 0, y: 0, w: 560, h: 480 };
+  }
+  return { x: parts[0], y: parts[1], w: parts[2], h: parts[3] };
+}
+
+function clearMentionsHover() {
+  const svg = $("graph-svg");
+  if (!svg) return;
+  svg.classList.remove("mentions-has-hover");
+  svg.querySelectorAll(".hl").forEach((el) => el.classList.remove("hl"));
+}
+
+function applyMentionsHover(nodeName) {
+  const svg = $("graph-svg");
+  if (!svg || !nodeName || state.graphMode !== "mentions") return;
+  clearMentionsHover();
+  svg.classList.add("mentions-has-hover");
+  const neighbors = new Set([nodeName]);
+  svg.querySelectorAll(".mentions-edge").forEach((edge) => {
+    const from = edge.getAttribute("data-from");
+    const to = edge.getAttribute("data-to");
+    if (from === nodeName || to === nodeName) {
+      edge.classList.add("hl");
+      if (from) neighbors.add(from);
+      if (to) neighbors.add(to);
+    }
+  });
+  svg.querySelectorAll(".mentions-node").forEach((node) => {
+    if (neighbors.has(node.getAttribute("data-node"))) {
+      node.classList.add("hl");
+    }
+  });
+}
+
+function effectiveHideInactive(allMembers, activeMembers) {
+  if (state.mentionsHideInactive !== null) return Boolean(state.mentionsHideInactive);
+  return allMembers.length > 20 && activeMembers.size >= 2 && activeMembers.size < allMembers.length;
+}
+
 function renderMentionsSvg(posts, curIdx) {
   const members = getMembers();
   const coord = members.find((m) => m.role === "coordinator") || { name: "coordinator", role: "coordinator" };
@@ -2903,6 +2958,8 @@ function renderMentionsSvg(posts, curIdx) {
   const allCounts = new Map();
   const unaddressedSet = new Set();
   const activeMembers = new Set();
+  const degreeMap = new Map();
+  const peerDegreeMap = new Map();
   const activePost = curIdx >= 0 && curIdx < posts.length ? posts[curIdx] : null;
   const activeEdgeKeys = new Set();
   const activeAllSender = activePost?.mentions?.all ? activePost.agent : null;
@@ -2922,7 +2979,6 @@ function renderMentionsSvg(posts, curIdx) {
       if (mn !== from && memberSet.has(mn)) directTargets.add(mn);
     }
     if (directTargets.size === 0 && !hasAll && rawChannels.length === 0 && typeof p.text === "string") {
-      // Fallback regex parse for fixtures without pre-parsed mentions
       const re = /(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,31})(?![A-Za-z0-9_-])/gi;
       let match;
       while ((match = re.exec(p.text)) !== null) {
@@ -2944,36 +3000,24 @@ function renderMentionsSvg(posts, curIdx) {
       activeMembers.add(to);
       const key = `${from}->${to}`;
       edgeWeights.set(key, (edgeWeights.get(key) || 0) + 1);
+      degreeMap.set(from, (degreeMap.get(from) || 0) + 1);
+      degreeMap.set(to, (degreeMap.get(to) || 0) + 1);
+      if (from !== coord.name && to !== coord.name) {
+        peerDegreeMap.set(from, (peerDegreeMap.get(from) || 0) + 1);
+        peerDegreeMap.set(to, (peerDegreeMap.get(to) || 0) + 1);
+      }
       if (i === curIdx) activeEdgeKeys.add(key);
     }
   }
 
-  let visible = state.mentionsHideInactive ? allMembers.filter((m) => activeMembers.has(m.name)) : allMembers;
+  const hideInactive = effectiveHideInactive(allMembers, activeMembers);
+  let visible = hideInactive ? allMembers.filter((m) => activeMembers.has(m.name)) : allMembers;
   if (visible.length === 0) visible = allMembers;
-
-  // Circular ring layout (ALL nodes evenly on one ellipse, coordinator at 12 o'clock)
-  const n = visible.length;
-  const ringRx = Math.min(204, Math.max(146, n * 24 + 34));
-  const ringRy = Math.min(148, Math.max(114, n * 16 + 24));
-  const coords = new Map();
-  visible.forEach((m, i) => {
-    const angle = -Math.PI / 2 + (Math.PI * 2 * i) / Math.max(1, n);
-    const lbl = truncateText(m.name, 11);
-    const w = Math.round(28 + estimatePillTextWidth(lbl) + 12);
-    const h = 30;
-    coords.set(m.name, { x: ringRx * Math.cos(angle), y: ringRy * Math.sin(angle), w, h, lbl, m });
-  });
-
-  // Dynamic tight viewBox covering pills, dashed halos, and upper-right @all badges
-  let minX = -80, maxX = 80, minY = -40, maxY = 40;
-  for (const pos of coords.values()) {
-    minX = Math.min(minX, pos.x - pos.w / 2 - 12);
-    maxX = Math.max(maxX, pos.x + pos.w / 2 + 20);
-    minY = Math.min(minY, pos.y - pos.h / 2 - 20);
-    maxY = Math.max(maxY, pos.y + pos.h / 2 + 12);
-  }
-  const pad = 16;
-  const vb = `${(minX - pad).toFixed(0)} ${(minY - pad).toFixed(0)} ${(maxX - minX + pad * 2).toFixed(0)} ${(maxY - minY + pad * 2).toFixed(0)}`;
+  state.mentionsLastStats = {
+    shown: visible.length,
+    total: allMembers.length,
+    hidden: Math.max(0, allMembers.length - visible.length),
+  };
 
   const showCoral = state.pbCursor != null || state.pbPlaying || (
     activePost?.ts && (Date.now() - new Date(activePost.ts).getTime()) < 20000
@@ -2982,6 +3026,7 @@ function renderMentionsSvg(posts, curIdx) {
   const isDark = document.documentElement.dataset.theme === "dark" ||
     (!document.documentElement.dataset.theme && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
   const edgeMuted = isDark ? "#6b7280" : "#9ca3af";
+  const peerStroke = isDark ? "#93c5fd" : "#64748b";
   const pillBorder = isDark ? "#343944" : "#d9dde4";
   const badgeBg = isDark ? "#23262e" : "#eef0f3";
 
@@ -2990,113 +3035,237 @@ function renderMentionsSvg(posts, curIdx) {
       <marker id="m-arrow-gray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
         <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="${edgeMuted}"/>
       </marker>
+      <marker id="m-arrow-peer" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+        <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="${peerStroke}"/>
+      </marker>
       <marker id="m-arrow-coral" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
         <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="var(--coral)"/>
       </marker>
     </defs>`;
 
-  const pillOffset = (pos, ux, uy, extra = 0) => {
+  // ============================
+  // Unified 1:1 Full-Size Vertical Multi-Column Pill Grid (all n, wheel-scrollable)
+  // ============================
+  const coordName = coord.name;
+  const visibleMap = new Map(visible.map((m) => [m.name, m]));
+  const hasCoord = visibleMap.has(coordName);
+  const otherWorkers = visible.filter((m) => m.name !== coordName);
+
+  const isLeadLike = (m) => (
+    (peerDegreeMap.get(m.name) || 0) >= 1 ||
+    (degreeMap.get(m.name) || 0) >= 6 ||
+    /^(?:lead-|monitor\b)/i.test(m.name)
+  );
+  const hubs = otherWorkers
+    .filter(isLeadLike)
+    .sort((a, b) => (degreeMap.get(b.name) || 0) - (degreeMap.get(a.name) || 0) || a.name.localeCompare(b.name));
+  const hubSet = new Set(hubs.map((m) => m.name));
+  const rest = otherWorkers
+    .filter((m) => !hubSet.has(m.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const ordered = [...hubs, ...rest];
+
+  const wrapEl = $("graph-canvas-wrap");
+  const availW = Math.max(280, (wrapEl?.clientWidth || 560) - 28);
+  const pillW = 126, pillH = 34, pillRx = 17;
+  const coordW = pillW, coordH = pillH, coordRx = pillRx;
+  const colGap = 16, sidePad = 18, rowPitch = 82, topPad = 24;
+  const useStagger = ordered.length > 2;
+  const staggerY = useStagger ? 14 : 0;
+  const maxCols = availW >= 740 ? 5 : 4;
+  const maxFitCols = Math.max(2, Math.min(maxCols, Math.floor((availW - sidePad * 2 + colGap) / (pillW + colGap))));
+  const cols = Math.max(1, Math.min(maxFitCols, Math.max(1, ordered.length)));
+  const svgW = Math.max(coordW + sidePad * 2, cols * pillW + Math.max(0, cols - 1) * colGap + sidePad * 2);
+  const coordX = svgW / 2;
+  const coordY = topPad + coordH / 2;
+  const gridTopY = topPad + coordH + 74;
+
+  const coords = new Map();
+  coords.set(coordName, { x: coordX, y: coordY, w: coordW, h: coordH, isCoord: true, row: -1, col: -1, m: coord });
+  let maxWorkerBottom = topPad + coordH;
+  ordered.forEach((m, i) => {
+    const row = Math.floor(i / cols);
+    const col = i % cols;
+    const rowCount = Math.min(cols, ordered.length - row * cols);
+    const rowW = rowCount * pillW + Math.max(0, rowCount - 1) * colGap;
+    const rowStartX = (svgW - rowW) / 2;
+    const cx = rowStartX + col * (pillW + colGap) + pillW / 2;
+    const colStagger = (rowCount >= 2 && col % 2 === 1) ? staggerY : 0;
+    const cy = gridTopY + row * rowPitch + colStagger + pillH / 2;
+    if (cy + pillH / 2 > maxWorkerBottom) maxWorkerBottom = cy + pillH / 2;
+    coords.set(m.name, { x: cx, y: cy, w: pillW, h: pillH, isCoord: false, row, col, m });
+  });
+  const svgH = ordered.length === 0 ? topPad + coordH + 36 : Math.max(196, maxWorkerBottom + 30);
+
+  const wc = ordered.length;
+  const coordEdgeOpacity = wc > 40 ? 0.24 : wc > 16 ? 0.42 : 0.62;
+  const coordPortX = coordX;
+  const coordPortY = coordY + coordH / 2;
+  let coordHasEdges = false;
+
+  const pillAnchor = (pos, targetX, targetY, extra = 0) => {
+    const dx = targetX - pos.x, dy = targetY - pos.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len, uy = dy / len;
     const hw = pos.w / 2 + extra;
     const hh = pos.h / 2 + extra;
     const tx = Math.abs(ux) > 1e-4 ? hw / Math.abs(ux) : Infinity;
     const ty = Math.abs(uy) > 1e-4 ? hh / Math.abs(uy) : Infinity;
-    return Math.min(tx, ty);
+    const t = Math.min(tx, ty);
+    return { x: pos.x + ux * t, y: pos.y + uy * t };
   };
 
-  const makeCurve = (from, to, { bend, stroke, width, dash = "", opacity = 0.85, marker, label = "" }) => {
+  const makeGridEdge = (from, to, { stroke, width, opacity, dash = "", marker, label = "", isCoordEdge = false, isBidi = false, labelT = 0.5 }) => {
     const a = coords.get(from), b = coords.get(to);
     if (!a || !b || from === to) return "";
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const ux = dx / len, uy = dy / len;
-    const extraA = unaddressedSet.has(from) ? 4 : 1;
-    const extraB = (unaddressedSet.has(to) ? 5 : 2) + 2;
-    const sx = a.x + ux * pillOffset(a, ux, uy, extraA);
-    const sy = a.y + uy * pillOffset(a, ux, uy, extraA);
-    const ex = b.x - ux * pillOffset(b, -ux, -uy, extraB);
-    const ey = b.y - uy * pillOffset(b, -ux, -uy, extraB);
-    const nx = -uy, ny = ux;
-    const qx = (sx + ex) / 2 + nx * bend;
-    const qy = (sy + ey) / 2 + ny * bend;
+    let sx, sy, ex, ey, qx, qy;
+    if (isCoordEdge) {
+      const fromCoord = from === coordName;
+      const worker = fromCoord ? b : a;
+      const wx = worker.x;
+      const wy = worker.y - worker.h / 2 - (unaddressedSet.has(worker.m.name) ? 4 : 1);
+      const wxOff = isBidi ? (fromCoord ? -14 : 14) : 0;
+      const clampedWx = Math.max(worker.x - worker.w / 2 + 18, Math.min(worker.x + worker.w / 2 - 18, wx + wxOff));
+      if (fromCoord) {
+        sx = coordPortX;
+        sy = coordPortY + 2;
+        ex = clampedWx;
+        ey = wy - 2;
+      } else {
+        sx = clampedWx;
+        sy = wy;
+        ex = coordPortX;
+        ey = coordPortY + 5;
+      }
+      const dxSign = Math.sign(worker.x - coordX);
+      const curvePull = worker.row === 0 ? (worker.x - coordX) * 0.2 : (worker.x - coordX) * 0.1;
+      qx = (sx + ex) / 2 + curvePull + (isBidi ? (fromCoord ? -16 : 16) : 0);
+      qy = (sy + ey) / 2 - (worker.row === 0 ? 18 : 0) + (dxSign === 0 && isBidi ? 0 : 0);
+    } else {
+      const pa = pillAnchor(a, b.x, b.y, unaddressedSet.has(from) ? 4 : 1);
+      const pb = pillAnchor(b, a.x, a.y, unaddressedSet.has(to) ? 5 : 2);
+      sx = pa.x; sy = pa.y; ex = pb.x; ey = pb.y;
+      const dx = ex - sx, dy = ey - sy;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len, ny = dx / len;
+      const bend = isBidi ? 18 : Math.min(18, len * 0.08);
+      qx = (sx + ex) / 2 + nx * bend;
+      qy = (sy + ey) / 2 + ny * bend;
+    }
+
     const pathEl = `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${qx.toFixed(1)} ${qy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" ${dash ? `stroke-dasharray="${dash}"` : ""} opacity="${opacity}" marker-end="${marker}"/>`;
-    if (!label) return pathEl;
-    const mx = 0.25 * sx + 0.5 * qx + 0.25 * ex;
-    const my = 0.25 * sy + 0.5 * qy + 0.25 * ey;
-    return `${pathEl}<text x="${mx.toFixed(1)}" y="${(my + 3.2).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="600" fill="${stroke === "var(--coral)" ? "var(--coral)" : "var(--fg-1)"}" stroke="var(--bg-0)" stroke-width="3.6" paint-order="stroke">${esc(label)}</text>`;
+    let lblEl = "";
+    if (label) {
+      const t = labelT;
+      const u = 1 - t;
+      const lx = u * u * sx + 2 * u * t * qx + t * t * ex;
+      const ly = u * u * sy + 2 * u * t * qy + t * t * ey;
+      lblEl = `<text x="${lx.toFixed(1)}" y="${(ly + 3.2).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="${stroke === "var(--coral)" ? "var(--coral)" : "var(--fg-1)"}" stroke="var(--bg-0)" stroke-width="3.4" paint-order="stroke">${esc(label)}</text>`;
+    }
+    return `<g class="mentions-edge" data-from="${esc(from)}" data-to="${esc(to)}">${pathEl}${lblEl}</g>`;
   };
 
-  // Optional @all broadcast dashed arrows (behind direct arrows)
   const broadcastLinks = [];
+  const coordLinks = [];
+  const peerLinks = [];
+  const hotLinks = [];
+
   if (state.mentionsExpandAll) {
     for (const [sender, cnt] of allCounts.entries()) {
       if (cnt <= 0 || !coords.has(sender)) continue;
       const isHotAll = showCoral && activeAllSender === sender;
       for (const target of visible) {
         if (target.name === sender) continue;
-        // Skip duplicating if strong chord looks crowded; curve slightly opposite
-        const a = coords.get(sender), b = coords.get(target.name);
-        const mx0 = (a.x + b.x) / 2, my0 = (a.y + b.y) / 2;
-        const dx = b.x - a.x, dy = b.y - a.y;
-        const inward = dx * (-my0) - dy * (-mx0) >= 0 ? 1 : -1;
-        broadcastLinks.push(makeCurve(sender, target.name, {
-          bend: inward * 26,
+        const isCoordEdge = sender === coordName || target.name === coordName;
+        if (isCoordEdge) coordHasEdges = true;
+        const el = makeGridEdge(sender, target.name, {
           stroke: isHotAll ? "var(--coral)" : edgeMuted,
-          width: isHotAll ? 1.5 : 1.1,
+          width: isHotAll ? 1.5 : 0.9,
+          opacity: isHotAll ? 0.85 : 0.16,
           dash: "4 3",
-          opacity: isHotAll ? 0.88 : 0.42,
           marker: isHotAll ? "url(#m-arrow-coral)" : "url(#m-arrow-gray)",
-        }));
+          isCoordEdge,
+        });
+        if (isHotAll) hotLinks.push(el);
+        else broadcastLinks.push(el);
       }
     }
   }
 
-  // Direct weighted @mention / replyTo arrows
-  const directLinks = [];
+  const totalEdges = edgeWeights.size;
   for (const [key, cnt] of edgeWeights.entries()) {
     const [from, to] = key.split("->");
     if (!coords.has(from) || !coords.has(to)) continue;
     const isBidi = edgeWeights.has(`${to}->${from}`);
-    const a = coords.get(from), b = coords.get(to);
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const mx0 = (a.x + b.x) / 2, my0 = (a.y + b.y) / 2;
-    const inward = dx * (-my0) - dy * (-mx0) >= 0 ? 1 : -1;
-    // Bidirectional pairs curve on exact opposite sides of their chord
-    const bend = isBidi ? 24 : inward * 14;
+    const isCoordEdge = from === coordName || to === coordName;
+    if (isCoordEdge) coordHasEdges = true;
     const isHot = showCoral && activeEdgeKeys.has(key);
-    directLinks.push(makeCurve(from, to, {
-      bend,
-      stroke: isHot ? "var(--coral)" : edgeMuted,
-      width: isHot ? Math.max(2.2, Math.min(3.4, 1.3 + (cnt - 1) * 0.65)) : Math.min(3.2, 1.2 + (cnt - 1) * 0.65),
-      opacity: isHot ? 0.96 : 0.78,
-      marker: isHot ? "url(#m-arrow-coral)" : "url(#m-arrow-gray)",
-      label: cnt >= 2 ? String(cnt) : "",
-    }));
+    const otherPos = from === coordName ? coords.get(to) : coords.get(from);
+    const isTopFan = isCoordEdge && otherPos?.row === 0;
+    const showLabel = isTopFan
+      ? (cnt >= 2 || totalEdges <= 30)
+      : (cnt >= 2 && totalEdges <= 90);
+    const labelT = isTopFan ? (from === coordName ? 0.34 : 0.62) : 0.48;
+
+    if (isHot) {
+      hotLinks.push(makeGridEdge(from, to, {
+        stroke: "var(--coral)",
+        width: Math.max(2.1, Math.min(3.2, 1.5 + (cnt - 1) * 0.45)),
+        opacity: 0.96,
+        marker: "url(#m-arrow-coral)",
+        isCoordEdge,
+        isBidi,
+        label: cnt >= 2 ? String(cnt) : "",
+        labelT,
+      }));
+    } else if (!isCoordEdge) {
+      peerLinks.push(makeGridEdge(from, to, {
+        stroke: peerStroke,
+        width: Math.min(2.4, 1.15 + (cnt - 1) * 0.35),
+        opacity: 0.58,
+        marker: "url(#m-arrow-peer)",
+        isCoordEdge: false,
+        isBidi,
+        label: showLabel ? String(cnt) : "",
+        labelT: 0.46,
+      }));
+    } else {
+      coordLinks.push(makeGridEdge(from, to, {
+        stroke: edgeMuted,
+        width: Math.min(2.4, 1.0 + (cnt - 1) * 0.25),
+        opacity: isTopFan ? Math.max(coordEdgeOpacity, 0.58) : coordEdgeOpacity,
+        marker: "url(#m-arrow-gray)",
+        isCoordEdge: true,
+        isBidi,
+        label: showLabel ? String(cnt) : "",
+        labelT,
+      }));
+    }
   }
 
-  // Horizontal rounded pill nodes matching Screenshot 5
-  const nodeSvg = visible.map((m) => {
+  // Full-size worker pills (never shrunk)
+  const workerNodesSvg = ordered.map((m) => {
     const pos = coords.get(m.name);
-    const isCoord = m.role === "coordinator";
     const retired = Boolean(m.killed);
-    const pal = beePalette(m.name, { isCoordinator: isCoord, silver: retired });
+    const pal = beePalette(m.name, { isCoordinator: false, silver: retired });
     const hasHalo = unaddressedSet.has(m.name);
     const allN = allCounts.get(m.name) || 0;
     const x0 = pos.x - pos.w / 2;
     const y0 = pos.y - pos.h / 2;
-    const beeX = x0 + 6;
-    const beeY = pos.y - 8.5;
-    const textX = beeX + 22;
+    const beeX = x0 + 8;
+    const beeY = pos.y - 9.2;
+    const textX = beeX + 25;
+    const lbl = truncateText(m.name, 10);
     const badgeW = allN >= 10 ? 34 : 30;
     const badgeX = pos.x + pos.w / 2 - badgeW + 6;
     const badgeY = y0 - 9;
-
     return `
-      <g class="hive-bee-node" data-open-worker="${esc(m.name)}">
+      <g class="hive-bee-node mentions-node" data-node="${esc(m.name)}" data-open-worker="${esc(m.name)}">
         <title>@${esc(m.name)} (${esc(memberStateLabel(m))})</title>
-        ${hasHalo ? `<rect x="${(x0 - 4).toFixed(1)}" y="${(y0 - 4).toFixed(1)}" width="${(pos.w + 8).toFixed(1)}" height="${(pos.h + 8).toFixed(1)}" rx="19" fill="none" stroke="${edgeMuted}" stroke-width="1.2" stroke-dasharray="3 2.5" opacity="0.65"/>` : ""}
-        <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${pos.w}" height="${pos.h}" rx="15" fill="var(--bg-0)" stroke="${pillBorder}" stroke-width="1.2" opacity="${retired ? 0.72 : 1}"/>
-        ${beeGlyphElements(pal, { x: beeX.toFixed(1), y: beeY.toFixed(1), scale: 1.05, opacity: retired ? 0.52 : 1, isCoordinator: isCoord })}
-        <text x="${textX.toFixed(1)}" y="${(pos.y + 4).toFixed(1)}" font-size="11.2" font-weight="650" fill="${retired ? "var(--fg-2)" : "var(--fg-0)"}" ${retired ? 'text-decoration="line-through"' : ""}>${esc(pos.lbl)}</text>
+        ${hasHalo ? `<rect x="${(x0 - 4).toFixed(1)}" y="${(y0 - 4).toFixed(1)}" width="${(pos.w + 8).toFixed(1)}" height="${(pos.h + 8).toFixed(1)}" rx="${pillRx + 4}" fill="none" stroke="${edgeMuted}" stroke-width="1.2" stroke-dasharray="3 2.5" opacity="0.65"/>` : ""}
+        <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${pos.w}" height="${pos.h}" rx="${pillRx}" fill="var(--bg-0)" stroke="${pillBorder}" stroke-width="1.25" ${retired ? 'stroke-dasharray="3 2.5" opacity="0.82"' : ""}/>
+        ${beeGlyphElements(pal, { x: beeX.toFixed(1), y: beeY.toFixed(1), scale: 1.15, opacity: retired ? 0.52 : 1, isCoordinator: false })}
+        <text x="${textX.toFixed(1)}" y="${(pos.y + 4.3).toFixed(1)}" font-size="12" font-weight="600" fill="${retired ? "var(--fg-2)" : "var(--fg-0)"}" ${retired ? 'text-decoration="line-through"' : ""}>${esc(lbl)}</text>
         ${allN > 0 ? `
           <g>
             <rect x="${badgeX.toFixed(1)}" y="${badgeY.toFixed(1)}" width="${badgeW}" height="15" rx="7.5" fill="${badgeBg}" stroke="${pillBorder}" stroke-width="0.9"/>
@@ -3105,21 +3274,85 @@ function renderMentionsSvg(posts, curIdx) {
       </g>`;
   }).join("");
 
-  return { vb, inner: `${defs}${broadcastLinks.join("")}${directLinks.join("")}${nodeSvg}`, activePost };
+  const coordPal = beePalette(coordName, { isCoordinator: true });
+  const coordAllN = allCounts.get(coordName) || 0;
+  const coordSvg = hasCoord ? (() => {
+    const x0 = coordX - coordW / 2;
+    const y0 = coordY - coordH / 2;
+    const badgeW = coordAllN >= 10 ? 34 : 30;
+    const badgeX = coordX + coordW / 2 - badgeW + 6;
+    const badgeY = y0 - 9;
+    return `
+      <g class="hive-bee-node mentions-node" data-node="${esc(coordName)}" data-open-worker="${esc(coordName)}">
+        <title>@${esc(coordName)} (协调器)</title>
+        <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${coordW}" height="${coordH}" rx="${coordRx}" fill="var(--bg-1)" stroke="var(--fg-0)" stroke-width="1.5"/>
+        ${beeGlyphElements(coordPal, { x: (x0 + 8).toFixed(1), y: (coordY - 9.2).toFixed(1), scale: 1.15, isCoordinator: true })}
+        <text x="${(x0 + 33).toFixed(1)}" y="${(coordY + 4.3).toFixed(1)}" font-size="12" font-weight="600" fill="var(--fg-0)">${esc(truncateText(coordName, 11))}</text>
+        ${coordHasEdges ? `<circle cx="${coordPortX.toFixed(1)}" cy="${coordPortY.toFixed(1)}" r="4.2" fill="var(--fg-0)" stroke="var(--bg-0)" stroke-width="1.8"/>` : ""}
+        ${coordAllN > 0 ? `
+          <g>
+            <rect x="${badgeX.toFixed(1)}" y="${badgeY.toFixed(1)}" width="${badgeW}" height="15" rx="7.5" fill="${badgeBg}" stroke="${pillBorder}" stroke-width="0.9"/>
+            <text x="${(badgeX + badgeW / 2).toFixed(1)}" y="${(badgeY + 10.6).toFixed(1)}" text-anchor="middle" font-size="8.7" font-weight="650" fill="var(--fg-0)">@all ${coordAllN}</text>
+          </g>` : ""}
+      </g>`;
+  })() : "";
+
+  return {
+    vb: `0 0 ${svgW} ${svgH}`,
+    width: svgW,
+    height: svgH,
+    inner: `${defs}${broadcastLinks.join("")}${coordLinks.join("")}${peerLinks.join("")}${hotLinks.join("")}${workerNodesSvg}${coordSvg}`,
+    activePost,
+    scrollMode: true,
+  };
 }
 
-function exportGraphSvg() {
+async function exportGraphSvg() {
   const svg = $("graph-svg");
   if (!svg) return;
   const clone = svg.cloneNode(true);
   clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  clone.classList.remove("mentions-has-hover", "scroll-mode");
+  clone.removeAttribute("style");
+  clone.querySelectorAll(".hl").forEach((el) => el.classList.remove("hl"));
+
+  const base = state.graphBaseVb || parseVbString(svg.getAttribute("viewBox"));
+  const vbStr = `${base.x} ${base.y} ${base.w} ${base.h}`;
+  clone.setAttribute("viewBox", vbStr);
+  const scale = base.w < 900 ? Math.min(2, 900 / base.w) : 1;
+  clone.setAttribute("width", String(Math.round(base.w * scale)));
+  clone.setAttribute("height", String(Math.round(base.h * scale)));
+
   const cs = getComputedStyle(document.documentElement);
   const bg = cs.getPropertyValue("--bg-0").trim() || "#ffffff";
-  clone.style.background = bg;
+  const bgRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+  bgRect.setAttribute("x", String(base.x));
+  bgRect.setAttribute("y", String(base.y));
+  bgRect.setAttribute("width", String(base.w));
+  bgRect.setAttribute("height", String(base.h));
+  bgRect.setAttribute("fill", bg);
+  clone.insertBefore(bgRect, clone.firstChild);
+
   let markup = new XMLSerializer().serializeToString(clone);
-  // Inline CSS custom properties so exported SVG renders accurately outside the app
   markup = markup.replace(/var\((--[a-z0-9-]+)\)/gi, (_, name) => cs.getPropertyValue(name).trim() || "#6b7280");
-  const blob = new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n${markup}`], { type: "image/svg+xml;charset=utf-8" });
+  const fullSvg = `<?xml version="1.0" encoding="UTF-8"?>\n${markup}`;
+
+  if (state.canCallServer && app) {
+    try {
+      const res = await callTool("app_export_svg", {
+        swarmId: currentSwarmId(),
+        graphMode: state.graphMode,
+        svg: fullSvg,
+      });
+      showToast(`已导出到 ${res?.displayPath || res?.path || "~/Downloads"}`, false, 5000);
+      return;
+    } catch (err) {
+      showToast(`导出 SVG 失败：${err?.message || String(err)}`, true, 4500);
+      return;
+    }
+  }
+
+  const blob = new Blob([fullSvg], { type: "image/svg+xml;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -3133,6 +3366,7 @@ function exportGraphSvg() {
 
 function renderGraph() {
   const svg = $("graph-svg");
+  const wrap = $("graph-canvas-wrap");
   const statsEl = $("graph-stats");
   const capEl = $("graph-caption");
   if (!svg) return;
@@ -3141,28 +3375,57 @@ function renderGraph() {
   const total = posts.length;
   const curIdx = total === 0 ? -1 : (state.pbCursor == null ? total - 1 : Math.max(0, Math.min(total - 1, state.pbCursor)));
 
-  // Info stats: "<N> 条发言 over <duration>"
+  if (!state.swarm) {
+    state.graphBaseVb = { x: 0, y: 0, w: 560, h: 400 };
+    wrap?.classList.remove("scroll-mode");
+    svg.classList.remove("scroll-mode");
+    svg.removeAttribute("width");
+    svg.removeAttribute("height");
+    svg.style.width = "";
+    svg.style.height = "";
+    svg.setAttribute("viewBox", "0 0 560 400");
+    setHtml(svg, `<text x="280" y="200" text-anchor="middle" font-size="13" fill="var(--fg-2)">未绑定蜂群</text>`);
+    capEl?.classList.add("hidden");
+    updatePlaybackControls();
+    return;
+  }
+
+  const res = state.graphMode === "mentions" ? renderMentionsSvg(posts, curIdx) : renderHiveSvg(posts, curIdx);
+  const scrollMode = Boolean(res.scrollMode);
+  state.graphBaseVb = parseVbString(res.vb);
+  clearMentionsHover();
+  wrap?.classList.toggle("scroll-mode", scrollMode);
+  svg.classList.toggle("scroll-mode", scrollMode);
+  svg.setAttribute("viewBox", res.vb);
+  if (scrollMode && res.width && res.height) {
+    svg.setAttribute("width", String(res.width));
+    svg.setAttribute("height", String(res.height));
+    svg.style.width = `${res.width}px`;
+    svg.style.height = `${res.height}px`;
+    svg.style.maxWidth = "";
+    svg.style.maxHeight = "";
+  } else {
+    svg.removeAttribute("width");
+    svg.removeAttribute("height");
+    svg.style.width = "";
+    svg.style.height = "";
+    svg.style.maxWidth = "760px";
+    svg.style.maxHeight = "";
+  }
+  setHtml(svg, res.inner);
+
   if (statsEl) {
     let span = "";
     if (total >= 2 && posts[0]?.ts && posts[total - 1]?.ts) {
       const dt = new Date(posts[total - 1].ts).getTime() - new Date(posts[0].ts).getTime();
       if (dt > 0) span = ` over ${fmtSpanDuration(dt)}`;
     }
-    statsEl.innerHTML = `<strong>${total}</strong> 条发言${esc(span)}`;
+    const ms = state.graphMode === "mentions" ? state.mentionsLastStats : null;
+    const memberSuffix = ms && ms.shown < ms.total ? ` · 显示 ${ms.shown}/${ms.total} 成员` : "";
+    statsEl.innerHTML = `<strong>${total}</strong> 条发言${esc(span)}${esc(memberSuffix)}`;
   }
 
   updatePlaybackControls();
-
-  if (!state.swarm) {
-    svg.setAttribute("viewBox", "0 0 560 400");
-    setHtml(svg, `<text x="280" y="200" text-anchor="middle" font-size="13" fill="var(--fg-2)">未绑定蜂群</text>`);
-    capEl?.classList.add("hidden");
-    return;
-  }
-
-  const res = state.graphMode === "mentions" ? renderMentionsSvg(posts, curIdx) : renderHiveSvg(posts, curIdx);
-  svg.setAttribute("viewBox", res.vb);
-  setHtml(svg, res.inner);
 
   if (capEl) {
     if ((state.pbCursor != null || state.pbPlaying) && res.activePost) {
@@ -3473,7 +3736,11 @@ document.addEventListener("click", (e) => {
 
   const gmode = target.closest("[data-gmode]");
   if (gmode) {
-    state.graphMode = gmode.dataset.gmode;
+    if (state.graphMode !== gmode.dataset.gmode) {
+      state.graphMode = gmode.dataset.gmode;
+      const wrap = $("graph-canvas-wrap");
+      if (wrap) wrap.scrollTop = 0;
+    }
     return renderGraph();
   }
 
@@ -3761,14 +4028,45 @@ $("pb-live")?.addEventListener("click", () => {
   renderGraph();
 });
 $("toggle-hide-inactive")?.addEventListener("click", () => {
-  state.mentionsHideInactive = !state.mentionsHideInactive;
+  const cur = $("toggle-hide-inactive")?.getAttribute("aria-checked") === "true";
+  state.mentionsHideInactive = !cur;
   renderGraph();
 });
 $("toggle-expand-all")?.addEventListener("click", () => {
   state.mentionsExpandAll = !state.mentionsExpandAll;
   renderGraph();
 });
-$("btn-export-svg")?.addEventListener("click", exportGraphSvg);
+$("btn-export-svg")?.addEventListener("click", () => void exportGraphSvg());
+
+// Mentions hover isolation
+$("graph-svg")?.addEventListener("mouseover", (e) => {
+  if (state.graphMode !== "mentions") return;
+  const node = e.target.closest?.(".mentions-node");
+  if (!node) return;
+  const name = node.getAttribute("data-node");
+  if (name) applyMentionsHover(name);
+});
+$("graph-svg")?.addEventListener("mouseout", (e) => {
+  if (state.graphMode !== "mentions") return;
+  const node = e.target.closest?.(".mentions-node");
+  if (!node) return;
+  if (e.relatedTarget && node.contains(e.relatedTarget)) return;
+  clearMentionsHover();
+});
+
+// ResizeObserver: reflow vertical multi-column grid cleanly when side pane resizes
+let lastGraphWrapWidth = 0;
+let graphResizeTimer = null;
+if (typeof ResizeObserver !== "undefined" && $("graph-canvas-wrap")) {
+  new ResizeObserver((entries) => {
+    const w = Math.round(entries[0]?.contentRect?.width || 0);
+    if (!w || Math.abs(w - lastGraphWrapWidth) < 20) return;
+    lastGraphWrapWidth = w;
+    if (state.view !== "graph" || state.graphMode !== "mentions" || !state.swarm) return;
+    clearTimeout(graphResizeTimer);
+    graphResizeTimer = setTimeout(() => renderGraph(), 120);
+  }).observe($("graph-canvas-wrap"));
+}
 
 // Rules editor
 $("rules-editor")?.addEventListener("input", (e) => {

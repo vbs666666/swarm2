@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ENGINES } from "./engines/index.mjs";
@@ -224,6 +225,9 @@ export const TOOLS = [
   toolDef("app_save_rules", "Save, add, or reset personal custom rules in rules/AGENTS.local.md from the UI (app-only).", {
     content: S, action: S, rule: S, title: S, scope: S,
   }, null, { _meta: APP_ONLY }),
+  toolDef("app_export_svg", "Save an exported graph SVG to ~/Downloads (or plugin exports dir) (app-only).", {
+    swarmId: S, graphMode: S, svg: S, filename: S,
+  }, ["svg"], { _meta: APP_ONLY }),
 ];
 
 export function resolveDataDir(explicitDir) {
@@ -968,6 +972,70 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       else if (action === "set" || action === "save") res = setCustomRules({ content: args.content }, rulesOpts);
       else throw new Error(`Unsupported app_save_rules action "${action}".`);
       return { text: formatCustomRulesResult(action === "save" ? "set" : action, res), structuredContent: res };
+    }
+    case "app_export_svg": {
+      const svg = args.svg;
+      if (typeof svg !== "string" || !svg.trim()) {
+        throw new Error("svg content must be a non-empty string.");
+      }
+      const bytes = Buffer.byteLength(svg, "utf8");
+      if (bytes > 10 * 1024 * 1024) {
+        throw new Error(`SVG payload exceeds 10 MiB limit (${bytes} bytes).`);
+      }
+      if (!svg.includes("<svg")) {
+        throw new Error("Invalid SVG payload: missing <svg> root element.");
+      }
+
+      const d = new Date();
+      const pad2 = (n) => String(n).padStart(2, "0");
+      const stamp = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+      const modeSlug = String(args.graphMode || "graph").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "graph";
+      let swarmSlug = "swarm2";
+      if (args.swarmId && runtime.board.sessions.has(args.swarmId)) {
+        const title = runtime.board.sessions.get(args.swarmId)?.meta?.title || args.swarmId;
+        swarmSlug = String(title).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || String(args.swarmId).replace(/[^a-z0-9_-]+/gi, "-");
+      }
+
+      let filename = "";
+      if (typeof args.filename === "string" && args.filename.trim()) {
+        const base = args.filename.replace(/\\/g, "/").split("/").pop() || "";
+        const sanitized = base.replace(/\.\.+/g, ".").replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^[.-]+/, "");
+        if (sanitized) filename = sanitized.toLowerCase().endsWith(".svg") ? sanitized : `${sanitized}.svg`;
+      }
+      if (!filename) filename = `${swarmSlug}-${modeSlug}-${stamp}.svg`;
+
+      const home = os.homedir();
+      const candidates = [];
+      if (process.env.SWARM2_EXPORT_DIR && process.env.SWARM2_EXPORT_DIR.trim()) {
+        candidates.push(path.resolve(process.env.SWARM2_EXPORT_DIR.trim()));
+      } else {
+        candidates.push(path.join(home, "Downloads"));
+        candidates.push(path.join(runtime.dataDir, "exports"));
+      }
+
+      let savedPath = null;
+      let lastErr = null;
+      for (const dir of candidates) {
+        try {
+          fs.mkdirSync(dir, { recursive: true });
+          const target = path.join(dir, filename);
+          fs.writeFileSync(target, svg, "utf8");
+          savedPath = target;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!savedPath) {
+        throw new Error(`Failed to write SVG export: ${lastErr?.message || String(lastErr)}`);
+      }
+      const displayPath = home && savedPath.startsWith(home + path.sep)
+        ? `~${savedPath.slice(home.length)}`
+        : savedPath;
+      return {
+        text: `Saved SVG to ${displayPath}`,
+        structuredContent: { path: savedPath, displayPath, filename, bytes },
+      };
     }
     default:
       throw new Error(`Unknown tool "${name}".`);

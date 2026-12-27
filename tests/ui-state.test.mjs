@@ -382,3 +382,54 @@ test("8. swarm2_spawn thread/taskSummary, planHint, helper inheritance, and init
   assert.ok(sp7.text.includes("already has 6 threads"));
   await rt.waitForBoard(sid, { mode: "all_done", since: 0, timeoutSec: 10 });
 });
+
+test("9. app_export_svg writes sanitized SVG file to SWARM2_EXPORT_DIR and rejects invalid payloads", async (t) => {
+  const dir = makeTempDir(t);
+  const dataDir = path.join(dir, "data");
+  const exportDir = path.join(dir, "exports");
+  const workDir = path.join(dir, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const prevExportDir = process.env.SWARM2_EXPORT_DIR;
+  process.env.SWARM2_EXPORT_DIR = exportDir;
+  t.after(() => {
+    if (prevExportDir === undefined) delete process.env.SWARM2_EXPORT_DIR;
+    else process.env.SWARM2_EXPORT_DIR = prevExportDir;
+  });
+
+  const rt = new SwarmRuntime(dataDir, {
+    appServer: new AppServerClient({ codexBin: MOCK_APP_SERVER }),
+  });
+  t.after(async () => { await rt.close(); });
+
+  const init = await executeTool(rt, "swarm2_session", {
+    action: "init",
+    title: "Export Test Swarm",
+    cwd: workDir,
+  }, { hostConversationId: "conv-export" });
+  const sid = init.structuredContent.swarmId;
+
+  const sampleSvg = '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#fff"/></svg>';
+  const res = await executeTool(rt, "app_export_svg", {
+    swarmId: sid,
+    graphMode: "mentions",
+    filename: "../../evil/path/my graph!.svg",
+    svg: sampleSvg,
+  });
+  assert.ok(res.structuredContent.path.startsWith(exportDir + path.sep));
+  assert.equal(path.dirname(res.structuredContent.path), exportDir);
+  assert.ok(res.structuredContent.filename.endsWith(".svg"));
+  assert.ok(!res.structuredContent.filename.includes(".."));
+  assert.ok(!res.structuredContent.filename.includes("/"));
+  assert.equal(fs.readFileSync(res.structuredContent.path, "utf8"), sampleSvg);
+  assert.equal(res.structuredContent.bytes, Buffer.byteLength(sampleSvg, "utf8"));
+  assert.ok(res.structuredContent.displayPath);
+
+  await assert.rejects(
+    () => executeTool(rt, "app_export_svg", { swarmId: sid, svg: "<html>not svg</html>" }),
+    /missing <svg>/i
+  );
+  await assert.rejects(
+    () => executeTool(rt, "app_export_svg", { swarmId: sid, svg: "   " }),
+    /non-empty string/i
+  );
+});
