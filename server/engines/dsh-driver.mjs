@@ -12,11 +12,55 @@ const API_KEY_PROVIDER = "deepseek-official";
 const ACCOUNT_PROVIDER = "deepseek-account";
 const DEFAULT_MODEL = "deepseek-flash";
 
+const DSH_NATIVE_EFFORTS = Object.freeze(["off", "low", "high", "max"]);
 const DSH_MODELS = Object.freeze([
-  { slug: "deepseek-flash", name: "DeepSeek Flash", isDefault: true, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
-  { slug: "deepseek-v4-flash", name: "DeepSeek V4 Flash", isDefault: false, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
-  { slug: "deepseek-v4-pro", name: "DeepSeek V4 Pro", isDefault: false, reasoningLevels: ["low", "medium", "high", "xhigh", "max"] },
+  { slug: "deepseek-flash", name: "DeepSeek Flash", isDefault: true, reasoningLevels: DSH_NATIVE_EFFORTS, defaultReasoningEffort: "high" },
+  { slug: "deepseek-v4-flash", name: "DeepSeek V4 Flash", isDefault: false, reasoningLevels: DSH_NATIVE_EFFORTS, defaultReasoningEffort: "high" },
+  { slug: "deepseek-v4-pro", name: "DeepSeek V4 Pro", isDefault: false, reasoningLevels: DSH_NATIVE_EFFORTS, defaultReasoningEffort: "high" },
 ]);
+
+const DSH_EFFORT_FALLBACKS = Object.freeze({
+  off: ["none"],
+  none: ["off"],
+  minimal: ["low", "medium", "high"],
+  low: ["minimal", "medium", "high"],
+  medium: ["high", "low", "max"],
+  high: ["medium", "max", "low"],
+  xhigh: ["max", "high", "medium"],
+  max: ["xhigh", "high", "medium"],
+  ultra: ["max", "xhigh", "high"],
+  persistent: ["max", "xhigh", "high"],
+});
+
+function pickDefaultDshEffort(efforts) {
+  if (!Array.isArray(efforts) || !efforts.length) return undefined;
+  if (efforts.includes("high")) return "high";
+  if (efforts.includes("medium")) return "medium";
+  return efforts.find((x) => x !== "off" && x !== "none") || efforts[0];
+}
+
+function normalizeDshNativeEffort(raw) {
+  const e = normalizeEffortForEngine("dsh", raw);
+  if (e === "off" || e === "none") return "off";
+  if (e === "minimal" || e === "low" || e === "medium") return "low";
+  if (e === "high") return "high";
+  if (e === "xhigh" || e === "max" || e === "ultra" || e === "persistent") return "max";
+  return "low";
+}
+
+export function resolveDshEffortForModel(rawEffort, provider, model, profileInfo) {
+  const e = typeof rawEffort === "string" ? rawEffort.trim().toLowerCase() : "";
+  if (!e || e === "default") return null;
+  if (NATIVE_PROVIDERS.has(provider)) return normalizeDshNativeEffort(e);
+  const custom = profileInfo?.customModels?.find((m) => m.provider === provider && m.id === model);
+  const supported = Array.isArray(custom?.reasoningEfforts) ? custom.reasoningEfforts : [];
+  if (!supported.length) return null;
+  if (supported.includes(e)) return e;
+  for (const cand of DSH_EFFORT_FALLBACKS[e] || []) {
+    if (supported.includes(cand)) return cand;
+  }
+  return supported.find((x) => x !== "off" && x !== "none") || supported[0];
+}
 
 const NATIVE_PROVIDERS = new Set([API_KEY_PROVIDER, ACCOUNT_PROVIDER]);
 const BRIDGE_TOOL_PREFIXES = ["mcp__swarm2__", "mcp__swarm__"];
@@ -88,9 +132,13 @@ function parseLlmPiAiModels(lines) {
   let inModels = false;
   let modelsIndent = -1;
   let curModel = null;
+  let inEffortsMap = false;
+  let effortsIndent = -1;
   const flushModel = () => {
     if (curModel && curProvider) customModels.push({ provider: curProvider, ...curModel });
     curModel = null;
+    inEffortsMap = false;
+    effortsIndent = -1;
   };
   for (let i = start + 1; i < lines.length; i++) {
     const rawLine = lines[i];
@@ -151,7 +199,22 @@ function parseLlmPiAiModels(lines) {
       if (nameMatch) { curModel.name = nameMatch[1]; continue; }
       const reInline = content.match(/^reasoningEfforts:\s*\[([^\]]*)\]/);
       if (reInline) {
+        inEffortsMap = false;
         curModel.reasoningEfforts = reInline[1].split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+        continue;
+      }
+      if (/^reasoningEfforts:\s*$/.test(content)) {
+        inEffortsMap = true;
+        effortsIndent = indent;
+        continue;
+      }
+      if (inEffortsMap) {
+        if (indent <= effortsIndent) {
+          inEffortsMap = false;
+        } else {
+          const kMatch = content.match(/^([A-Za-z0-9_-]+):/);
+          if (kMatch && !curModel.reasoningEfforts.includes(kMatch[1])) curModel.reasoningEfforts.push(kMatch[1]);
+        }
       }
     }
   }
@@ -245,11 +308,8 @@ function writeDshPatchOverlay({
   const entries = [];
   const profileInfo = readHeadlessProfileInfo();
   const pm = splitProviderModel(model, profileInfo);
-  const rawEffort = typeof effort === "string" ? effort.trim().toLowerCase() : "";
-  const explicitEffort = rawEffort && rawEffort !== "default" && rawEffort !== "off"
-    ? normalizeEffortForEngine("dsh", rawEffort)
-    : null;
-  const canUseEffort = Boolean(explicitEffort && supportsReasoningEffort(pm.provider, pm.model, profileInfo));
+  const explicitEffort = resolveDshEffortForModel(effort, pm.provider, pm.model, profileInfo);
+  const canUseEffort = Boolean(explicitEffort);
 
   if (pm.provider === ACCOUNT_PROVIDER) {
     entries.push(
@@ -375,19 +435,25 @@ export class DshDriver {
 
     if (profDef && profDef.provider && !NATIVE_PROVIDERS.has(profDef.provider)) {
       const defCustom = info.customModels.find((c) => c.provider === profDef.provider && c.id === profDef.model);
+      const defEfforts = defCustom?.reasoningEfforts || [];
+      const defEffort = pickDefaultDshEffort(defEfforts);
       pushModel({
         slug: profDef.model || defaultModel,
         name: defCustom?.name || profDef.model || defaultModel,
         isDefault: true,
-        reasoningLevels: defCustom?.reasoningEfforts || [],
+        reasoningLevels: defEfforts,
+        ...(defEffort ? { defaultReasoningEffort: defEffort } : {}),
       });
       for (const c of info.customModels) {
         const slug = c.provider === profDef.provider ? c.id : `${c.provider}/${c.id}`;
+        const effs = c.reasoningEfforts || [];
+        const dEff = pickDefaultDshEffort(effs);
         pushModel({
           slug,
           name: c.name || c.id,
           isDefault: false,
-          reasoningLevels: c.reasoningEfforts || [],
+          reasoningLevels: effs,
+          ...(dEff ? { defaultReasoningEffort: dEff } : {}),
         });
       }
       if (all) {
@@ -401,18 +467,22 @@ export class DshDriver {
           slug: profDef.model,
           name: profDef.model,
           isDefault: true,
-          reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+          reasoningLevels: DSH_NATIVE_EFFORTS,
+          defaultReasoningEffort: "high",
         });
       }
       for (const m of DSH_MODELS) {
         pushModel({ ...m, isDefault: m.slug === defaultModel });
       }
       for (const c of info.customModels) {
+        const effs = c.reasoningEfforts || [];
+        const dEff = pickDefaultDshEffort(effs);
         pushModel({
           slug: `${c.provider}/${c.id}`,
           name: c.name || c.id,
           isDefault: false,
-          reasoningLevels: c.reasoningEfforts || [],
+          reasoningLevels: effs,
+          ...(dEff ? { defaultReasoningEffort: dEff } : {}),
         });
       }
     }

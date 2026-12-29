@@ -87,27 +87,34 @@ export function listLocalModels({ codexHome } = {}) {
     }
   } catch { /* missing or unreadable config.toml */ }
 
-  const catalogPath = catalogFile ? catalogFile.replace(/^~(?=\/|$)/, HOME) : path.join(home, "magpie-desktop-models.json");
+  const preferredCatalog = catalogFile ? catalogFile.replace(/^~(?=\/|$)/, HOME) : path.join(home, "magpie-desktop-models.json");
+  const fallbackCatalog = path.join(home, "models_cache.json");
+  const catalogPaths = [preferredCatalog, fallbackCatalog].filter((p, i, a) => p && a.indexOf(p) === i && fs.existsSync(p));
+  const catalogPath = catalogPaths[0] || preferredCatalog;
   const models = [];
   const seen = new Set();
-  try {
-    const raw = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
-    for (const m of Array.isArray(raw?.models) ? raw.models : []) {
-      const slug = typeof m?.slug === "string" ? m.slug.trim() : "";
-      if (!slug || m.visibility === "hide" || seen.has(slug)) continue;
-      seen.add(slug);
-      const displayName = String(m.display_name || slug).trim();
-      const description = String(m.description || "").trim();
-      const reasoningLevels = (Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : [])
-        .map((r) => (typeof r === "string" ? r : r?.effort)).filter(Boolean);
-      models.push({
-        slug, displayName, description,
-        isGroup: /^(?:auto|group)\//.test(slug) || /routing group/i.test(`${displayName} ${description}`),
-        isDefault: defaultModel === slug,
-        reasoningLevels,
-      });
-    }
-  } catch { /* missing or malformed catalog */ }
+  for (const file of catalogPaths) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      for (const m of Array.isArray(raw?.models) ? raw.models : []) {
+        const slug = typeof m?.slug === "string" ? m.slug.trim() : "";
+        if (!slug || m.visibility === "hide" || seen.has(slug)) continue;
+        seen.add(slug);
+        const displayName = String(m.display_name || slug).trim();
+        const description = String(m.description || "").trim();
+        const reasoningLevels = (Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : [])
+          .map((r) => (typeof r === "string" ? r : r?.effort)).filter(Boolean);
+        const defaultReasoningEffort = typeof m.default_reasoning_level === "string" ? m.default_reasoning_level.trim() : null;
+        models.push({
+          slug, displayName, description,
+          isGroup: /^(?:auto|group)\//.test(slug) || /routing group/i.test(`${displayName} ${description}`),
+          isDefault: defaultModel === slug,
+          reasoningLevels,
+          ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+        });
+      }
+    } catch { /* missing or malformed catalog */ }
+  }
   if (defaultModel && !seen.has(defaultModel)) {
     models.unshift({
       slug: defaultModel, displayName: defaultModel, description: "Default Codex model",
