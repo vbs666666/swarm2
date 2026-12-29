@@ -50,10 +50,20 @@
     --blue: #3b82f6;
     --ink-pill: #1f2937;
 
+    --engine-agy-bg: rgba(14, 116, 144, 0.1);
+    --engine-agy-fg: #0e7490;
     --engine-codex-bg: rgba(37, 99, 235, 0.08);
     --engine-codex-fg: #1d4ed8;
+    --engine-claude-bg: rgba(217, 119, 6, 0.11);
+    --engine-claude-fg: #b45309;
     --engine-dsh-bg: rgba(13, 148, 136, 0.09);
     --engine-dsh-fg: #0f766e;
+    --engine-gemini-bg: rgba(124, 58, 237, 0.09);
+    --engine-gemini-fg: #6d28d9;
+    --engine-opencode-bg: rgba(71, 85, 105, 0.1);
+    --engine-opencode-fg: #334155;
+    --engine-custom-bg: rgba(219, 39, 119, 0.09);
+    --engine-custom-fg: #be185d;
 
     --hover-bg: rgba(17, 24, 39, 0.035);
     --active-bg: rgba(17, 24, 39, 0.06);
@@ -99,10 +109,20 @@
     --blue: #60a5fa;
     --ink-pill: #f3f4f6;
 
+    --engine-agy-bg: rgba(34, 211, 238, 0.14);
+    --engine-agy-fg: #67e8f9;
     --engine-codex-bg: rgba(96, 165, 250, 0.14);
     --engine-codex-fg: #93c5fd;
+    --engine-claude-bg: rgba(251, 191, 36, 0.14);
+    --engine-claude-fg: #fcd34d;
     --engine-dsh-bg: rgba(45, 212, 191, 0.13);
     --engine-dsh-fg: #5eead4;
+    --engine-gemini-bg: rgba(167, 139, 250, 0.15);
+    --engine-gemini-fg: #c4b5fd;
+    --engine-opencode-bg: rgba(148, 163, 184, 0.16);
+    --engine-opencode-fg: #cbd5e1;
+    --engine-custom-bg: rgba(244, 114, 182, 0.14);
+    --engine-custom-fg: #f9a8d4;
 
     --hover-bg: rgba(255, 255, 255, 0.045);
     --active-bg: rgba(255, 255, 255, 0.08);
@@ -140,10 +160,20 @@
       --amber: #f59e0b;
       --blue: #60a5fa;
       --ink-pill: #f3f4f6;
+      --engine-agy-bg: rgba(34, 211, 238, 0.14);
+      --engine-agy-fg: #67e8f9;
       --engine-codex-bg: rgba(96, 165, 250, 0.14);
       --engine-codex-fg: #93c5fd;
+      --engine-claude-bg: rgba(251, 191, 36, 0.14);
+      --engine-claude-fg: #fcd34d;
       --engine-dsh-bg: rgba(45, 212, 191, 0.13);
       --engine-dsh-fg: #5eead4;
+      --engine-gemini-bg: rgba(167, 139, 250, 0.15);
+      --engine-gemini-fg: #c4b5fd;
+      --engine-opencode-bg: rgba(148, 163, 184, 0.16);
+      --engine-opencode-fg: #cbd5e1;
+      --engine-custom-bg: rgba(244, 114, 182, 0.14);
+      --engine-custom-fg: #f9a8d4;
       --hover-bg: rgba(255, 255, 255, 0.045);
       --active-bg: rgba(255, 255, 255, 0.08);
       --scrim: rgba(0, 0, 0, 0.5);
@@ -412,15 +442,12 @@
   .bee-tile.sm { width: 24px; height: 24px; border-radius: 6px; }
   .bee-tile.md { width: 30px; height: 30px; border-radius: 7px; }
   .bee-tile.lg { width: 38px; height: 38px; border-radius: 9px; }
-  .bee-tile.xl { width: 52px; height: 52px; border-radius: 10px; overflow: hidden; }
   .bee-tile svg { display: block; image-rendering: pixelated; overflow: visible; }
   .bee-tile.xs svg { width: 16px; height: 16px; }
   .bee-tile.sm svg { width: 20px; height: 19px; }
   .bee-tile.md svg { width: 24px; height: 22px; }
   .bee-tile.lg svg { width: 32px; height: 29px; }
-  .bee-tile.xl svg { width: 42px; height: 40px; position: relative; z-index: 1; }
   .bee-tile.coord { background: #1c1b22; }
-  .bee-tile.sleepy-z-badge { position: relative; }
   .bee-z-mark {
     position: absolute;
     top: 4px;
@@ -464,8 +491,13 @@
     flex-shrink: 0;
     line-height: 1;
   }
+  .engine-tag.agy { background: var(--engine-agy-bg); color: var(--engine-agy-fg); }
   .engine-tag.codex { background: var(--engine-codex-bg); color: var(--engine-codex-fg); }
+  .engine-tag.claude { background: var(--engine-claude-bg); color: var(--engine-claude-fg); }
   .engine-tag.dsh { background: var(--engine-dsh-bg); color: var(--engine-dsh-fg); }
+  .engine-tag.gemini { background: var(--engine-gemini-bg); color: var(--engine-gemini-fg); }
+  .engine-tag.opencode { background: var(--engine-opencode-bg); color: var(--engine-opencode-fg); }
+  .engine-tag.custom { background: var(--engine-custom-bg); color: var(--engine-custom-fg); }
 
   .chip {
     display: inline-flex;
@@ -635,10 +667,6 @@
     background: var(--color-background-info);
     color: var(--blue);
   }
-  .check-circle.pending {
-    background: var(--bg-2);
-    color: var(--fg-2);
-  }
   .check-circle svg { width: 13px; height: 13px; }
   .progress-acc-title {
     font-size: 13px;
@@ -651,6 +679,7 @@
     flex-shrink: 0;
     transition: transform 160ms ease;
     display: inline-flex;
+    align-items: center;
   }
   .chev-icon.open { transform: rotate(180deg); }
   .progress-acc-body {
@@ -1689,16 +1718,6 @@
   .ins-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; font-size: 11.5px; color: var(--fg-2); }
   .ins-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   .ctrl-label { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--fg-1); }
-  .select-sm {
-    height: 25px;
-    padding: 0 7px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--bd-0);
-    background: var(--bg-0);
-    font-size: 11.5px;
-    color: var(--fg-0);
-    max-width: 200px;
-  }
   .ins-banner {
     padding: 7px 10px;
     border-radius: var(--radius-sm);
@@ -1993,18 +2012,6 @@
     gap: 6px;
     flex-wrap: wrap;
   }
-  .graph-select {
-    height: 26px;
-    padding: 0 7px;
-    border-radius: 7px;
-    border: 1px solid transparent;
-    background: transparent;
-    font-size: 12px;
-    color: var(--fg-1);
-    cursor: pointer;
-  }
-  .graph-select:hover { background: var(--hover-bg); color: var(--fg-0); }
-
   /* Pill toggle switch matching Screenshot 5 */
   .toggle-btn {
     display: inline-flex;
@@ -2279,17 +2286,23 @@
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(390px, 100vw);
+    width: min(396px, 100vw);
     background: var(--bg-0);
     border-left: 1px solid var(--bd-0);
     box-shadow: var(--shadow-panel);
     z-index: 45;
     display: flex;
     flex-direction: column;
-    transform: translateX(100%);
-    transition: transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 140ms ease;
   }
-  .utility-drawer.open { transform: translateX(0); }
+  .utility-drawer.open {
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+  }
 
   .drawer-head {
     display: flex;
@@ -2303,10 +2316,359 @@
   .drawer-title { font-size: 13.5px; font-weight: 600; }
   .drawer-tabs {
     display: flex;
-    gap: 16px;
+    gap: 12px;
     padding: 0 14px;
     border-bottom: 1px solid var(--bd-1);
     flex-shrink: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .drawer-tabs::-webkit-scrollbar { display: none; }
+  .drawer-tabs .subtab-btn { white-space: nowrap; flex-shrink: 0; }
+
+  /* Web-only header controls */
+  .web-hdr-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .web-hdr-controls .sw-select {
+    max-width: 196px;
+    background: var(--bg-1);
+    height: 26px;
+    font-size: 11.5px;
+  }
+
+  /* Unified crisp custom dropdown & combo input */
+  .sw-select {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    height: 30px;
+    min-width: 0;
+    padding: 0 7px 0 10px;
+    border-radius: 7px;
+    border: 1px solid var(--bd-0);
+    background: var(--bg-0);
+    color: var(--fg-0);
+    font-size: 12px;
+    line-height: 1;
+    text-align: left;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+  .sw-select:hover:not(:disabled) { border-color: color-mix(in srgb, var(--fg-0) 22%, var(--bd-0)); background: var(--bg-1); }
+  .sw-select.open { border-color: color-mix(in srgb, var(--fg-0) 38%, var(--bd-0)); background: var(--bg-0); }
+  .sw-select:disabled { opacity: 0.45; cursor: not-allowed; }
+  .sw-select.sm { height: 26px; font-size: 11.5px; padding: 0 6px 0 8px; }
+  .sw-select.full { width: 100%; }
+  .sw-select.ghost {
+    height: 26px;
+    padding: 0 6px 0 8px;
+    border-color: transparent;
+    background: transparent;
+    color: var(--fg-1);
+    font-size: 12px;
+  }
+  .sw-select.ghost:hover:not(:disabled),
+  .sw-select.ghost.open { background: var(--hover-bg); color: var(--fg-0); border-color: transparent; }
+  .sw-select-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+  .sw-select-chev {
+    width: 12px;
+    height: 12px;
+    color: var(--fg-2);
+    flex-shrink: 0;
+  }
+
+  .sw-combo {
+    display: flex;
+    align-items: stretch;
+    height: 30px;
+    border: 1px solid var(--bd-0);
+    border-radius: 7px;
+    background: var(--bg-0);
+    overflow: hidden;
+    min-width: 0;
+  }
+  .sw-combo:focus-within { border-color: color-mix(in srgb, var(--fg-0) 38%, var(--bd-0)); }
+  .sw-combo input,
+  .sw-combo input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0 8px 0 10px;
+    font-size: 12px;
+    color: var(--fg-0);
+    outline: none;
+  }
+  .sw-combo-btn {
+    width: 28px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-2);
+    border-left: 1px solid var(--bd-1);
+  }
+  .sw-combo-btn:hover { background: var(--hover-bg); color: var(--fg-0); }
+  .sw-combo-btn svg { width: 12px; height: 12px; }
+
+  .sw-menu {
+    position: fixed;
+    z-index: 120;
+    background: var(--bg-0);
+    border: 1px solid var(--bd-0);
+    border-radius: 9px;
+    box-shadow: var(--shadow-float);
+    padding: 4px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .sw-menu-opt {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 29px;
+    padding: 0 9px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--fg-0);
+    text-align: left;
+    flex-shrink: 0;
+  }
+  .sw-menu-opt:hover { background: var(--hover-bg); }
+  .sw-menu-opt.selected { font-weight: 600; background: var(--bg-1); }
+  .sw-menu-opt-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .sw-menu-opt-check { color: var(--fg-0); font-size: 11.5px; flex-shrink: 0; }
+  .sw-menu-empty { padding: 7px 10px; font-size: 11.5px; color: var(--fg-2); }
+  .sw-menu-row { display: flex; align-items: center; gap: 2px; border-radius: 6px; flex-shrink: 0; }
+  .sw-menu-row:hover { background: var(--hover-bg); }
+  .sw-menu-row.selected { background: var(--bg-1); }
+  .sw-menu-row .sw-menu-opt { flex: 1; min-width: 0; background: transparent; }
+  .sw-menu-row .sw-menu-opt:hover { background: transparent; }
+  .sw-menu-del {
+    width: 22px;
+    height: 22px;
+    margin-right: 4px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-2);
+    font-size: 13px;
+    flex-shrink: 0;
+    opacity: 0.6;
+  }
+  .sw-menu-del:hover { opacity: 1; background: var(--color-background-danger); color: var(--color-text-danger); }
+
+  /* Pill toggle switch */
+  .sw-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--fg-0);
+    cursor: pointer;
+    user-select: none;
+    line-height: 1.2;
+  }
+  .sw-switch:disabled { opacity: 0.45; cursor: not-allowed; }
+  .sw-switch-track {
+    position: relative;
+    width: 28px;
+    height: 16px;
+    border-radius: 99px;
+    background: var(--bd-0);
+    border: 0;
+    flex-shrink: 0;
+    transition: background 120ms ease;
+  }
+  .sw-switch-thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+    transition: left 120ms ease;
+  }
+  .sw-switch[aria-checked="true"] .sw-switch-track {
+    background: var(--fg-0);
+  }
+  .sw-switch[aria-checked="true"] .sw-switch-thumb {
+    left: 14px;
+    background: var(--bg-0);
+  }
+
+  /* CC Switch-style Subagent cards */
+  .cc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .cc-head-title { font-size: 13px; font-weight: 600; color: var(--fg-0); }
+  .cc-head-actions { display: flex; align-items: center; gap: 6px; }
+  .cc-list { display: flex; flex-direction: column; gap: 8px; }
+  .cc-card { border: 1px solid var(--bd-0); border-radius: 12px; background: var(--bg-0); overflow: hidden; transition: border-color 120ms ease, box-shadow 120ms ease; }
+  .cc-card:hover { border-color: color-mix(in srgb, var(--fg-0) 20%, var(--bd-0)); }
+  .cc-card.is-default { border-color: var(--fg-0); box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg-0) 10%, transparent); }
+  .cc-card.is-disabled .cc-monogram, .cc-card.is-disabled .cc-info { opacity: 0.56; }
+  .cc-card-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px; min-height: 52px; }
+  .cc-monogram { width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 11.5px; font-weight: 700; letter-spacing: -0.02em; flex-shrink: 0; background: var(--engine-custom-bg); color: var(--engine-custom-fg); }
+  .cc-monogram.agy { background: var(--engine-agy-bg); color: var(--engine-agy-fg); }
+  .cc-monogram.codex { background: var(--engine-codex-bg); color: var(--engine-codex-fg); }
+  .cc-monogram.claude { background: var(--engine-claude-bg); color: var(--engine-claude-fg); }
+  .cc-monogram.dsh { background: var(--engine-dsh-bg); color: var(--engine-dsh-fg); }
+  .cc-monogram.gemini { background: var(--engine-gemini-bg); color: var(--engine-gemini-fg); }
+  .cc-monogram.opencode { background: var(--engine-opencode-bg); color: var(--engine-opencode-fg); }
+  .cc-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .cc-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .cc-name { font-size: 12.8px; font-weight: 600; color: var(--fg-0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .cc-badge { display: inline-flex; align-items: center; height: 17px; padding: 0 6px; border-radius: var(--radius-pill); font-size: 10px; font-weight: 600; flex-shrink: 0; line-height: 1; }
+  .cc-badge.active { background: var(--fg-0); color: var(--bg-0); }
+  .cc-sub { font-size: 11px; color: var(--fg-2); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cc-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .cc-default-btn { height: 22px; padding: 0 8px; border-radius: var(--radius-pill); border: 1px solid var(--bd-0); background: var(--bg-0); color: var(--fg-1); font-size: 10.5px; font-weight: 500; white-space: nowrap; transition: background 110ms ease, color 110ms ease, border-color 110ms ease; }
+  .cc-default-btn:hover { background: var(--hover-bg); color: var(--fg-0); border-color: color-mix(in srgb, var(--fg-0) 24%, var(--bd-0)); }
+  .cc-icon-btn { width: 26px; height: 26px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; color: var(--fg-2); flex-shrink: 0; transition: background 110ms ease, color 110ms ease; }
+  .cc-icon-btn:hover { background: var(--hover-bg); color: var(--fg-0); }
+  .cc-icon-btn.active { background: var(--active-bg); color: var(--fg-0); }
+  .cc-icon-btn.danger:hover { background: var(--color-background-danger); color: var(--color-text-danger); }
+  .cc-icon-btn svg { width: 13.5px; height: 13.5px; }
+  .cc-edit-body { background: var(--bg-1); border-top: 1px solid var(--bd-1); padding: 11px 12px; display: flex; flex-direction: column; gap: 9px; }
+  .cc-empty { border: 1px dashed var(--bd-0); border-radius: 12px; background: var(--bg-1); padding: 20px 14px; display: flex; align-items: center; justify-content: center; text-align: center; }
+  .cc-empty-sub { font-size: 12px; color: var(--fg-2); line-height: 1.45; }
+
+  /* Flat grouped settings layout */
+  .set-section { display: flex; flex-direction: column; gap: 7px; }
+  .set-group { border: 1px solid var(--bd-0); border-radius: 12px; background: var(--bg-0); overflow: hidden; }
+  .set-row-inline { padding: 9px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--bd-1); min-height: 40px; }
+  .set-row-inline:first-child { border-top: 0; }
+  .cfg-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .cfg-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--fg-1);
+    min-width: 0;
+  }
+  .cfg-field.full { grid-column: 1 / -1; }
+  .cfg-field > input[type="text"],
+  .cfg-field > textarea {
+    width: 100%;
+    min-width: 0;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--bd-0);
+    background: var(--bg-0);
+    color: var(--fg-0);
+    font-size: 12px;
+    outline: none;
+  }
+  .cfg-field > input[type="text"]:focus,
+  .cfg-field > textarea:focus { border-color: color-mix(in srgb, var(--fg-0) 38%, var(--bd-0)); }
+  .cfg-field > textarea { height: auto; padding: 7px 9px; resize: vertical; min-height: 60px; line-height: 1.45; }
+  .cfg-checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    align-items: center;
+  }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .chip-removable {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 6px;
+    background: var(--bg-0);
+    border: 1px solid var(--bd-0);
+    font-size: 11px;
+    font-family: var(--font-mono);
+    color: var(--fg-0);
+  }
+  .chip-removable button {
+    font-size: 13px;
+    line-height: 1;
+    color: var(--fg-2);
+    padding: 0 1px;
+  }
+  .chip-removable button:hover { color: var(--color-text-danger); }
+  .chip-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--bd-0);
+    background: var(--bg-0);
+    color: var(--fg-1);
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+  .chip-toggle:hover { color: var(--fg-0); background: var(--hover-bg); }
+  .chip-toggle.active {
+    background: var(--fg-0);
+    color: var(--bg-0);
+    border-color: var(--fg-0);
+  }
+  .ins-perm-panel {
+    margin-top: 6px;
+    padding: 10px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--bd-0);
+    background: var(--bg-1);
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .members-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .members-toolbar .search-box { flex: 1; min-width: 0; }
+  .modal-body.cfg-modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+  }
+  .modal-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 16px;
+    border-top: 1px solid var(--bd-1);
+    flex-shrink: 0;
+    background: var(--bg-0);
+  }
+  @media (max-width: 520px) {
+    .cfg-grid { grid-template-columns: 1fr; }
+    .web-hdr-controls .sw-select { max-width: 124px; }
   }
   .drawer-body { flex: 1; min-height: 0; padding: 14px; }
   .drawer-pane { display: flex; flex-direction: column; gap: 16px; }
@@ -2439,8 +2801,10 @@
   .toast {
     position: fixed;
     bottom: 16px;
-    left: 50%;
-    transform: translateX(-50%);
+    left: 0;
+    right: 0;
+    margin: 0 auto;
+    width: fit-content;
     padding: 7px 14px;
     border-radius: var(--radius-pill);
     background: var(--fg-0);
@@ -2448,7 +2812,7 @@
     font-size: 12px;
     font-weight: 500;
     box-shadow: var(--shadow-toast);
-    z-index: 80;
+    z-index: 140;
     pointer-events: none;
     max-width: 90vw;
     overflow: hidden;
@@ -2504,6 +2868,11 @@
     <div class="header-row-1">
       <div id="hdr-title" class="swarm-title">Swarm²</div>
       <div class="header-right">
+        <div id="web-hdr-controls" class="web-hdr-controls hidden">
+          <span id="web-swarm-select-wrap"></span>
+          <button type="button" id="btn-web-new-swarm" class="btn sm quiet" title="新建蜂群">+ 新建</button>
+          <button type="button" id="btn-web-theme" class="icon-btn" title="切换深浅主题" aria-label="切换主题">◐</button>
+        </div>
         <button type="button" id="btn-live" class="live-pill" title="点击切换实时刷新 / 暂停">
           <span class="live-dot"></span>
           <span id="live-label">实时</span>
@@ -2600,9 +2969,12 @@
     <section id="view-members" class="view hidden" aria-label="成员">
       <div class="members-pane">
         <div class="members-search-wrap">
-          <div class="search-box">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-            <input id="members-search" type="search" placeholder="搜索成员" autocomplete="off" />
+          <div class="members-toolbar">
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+              <input id="members-search" type="search" placeholder="搜索成员" autocomplete="off" />
+            </div>
+            <button type="button" id="btn-open-spawn" class="btn sm primary" title="派发新成员">+ 派发</button>
           </div>
         </div>
         <div id="members-list" class="members-list scroll-y"></div>
@@ -2682,16 +3054,8 @@
             <span>展开 @all 广播连线</span>
           </button>
           <span id="graph-mentions-opts" style="display:inline-flex;align-items:center;gap:4px;">
-            <select id="pb-pacing" class="graph-select" aria-label="回放节奏">
-              <option value="even">匀速回放</option>
-              <option value="real">按时间间隔</option>
-            </select>
-            <select id="pb-speed" class="graph-select" aria-label="倍速">
-              <option value="0.5">0.5×</option>
-              <option value="1" selected>1×</option>
-              <option value="2">2×</option>
-              <option value="4">4×</option>
-            </select>
+            <span id="pb-pacing-wrap"></span>
+            <span id="pb-speed-wrap"></span>
           </span>
           <button type="button" id="btn-export-svg" class="graph-export-btn" title="导出 SVG 文件">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
@@ -2743,21 +3107,20 @@
     <div class="drawer-head">
       <span class="drawer-title">设置与管理</span>
       <div class="row-inline">
-        <button type="button" id="btn-drawer-refresh" class="icon-btn" title="立即刷新" aria-label="刷新">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
-        </button>
         <button type="button" id="btn-drawer-close" class="icon-btn" title="关闭" aria-label="关闭">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
         </button>
       </div>
     </div>
     <div class="drawer-tabs">
-      <button type="button" class="subtab-btn active" data-dtab="swarm">并发与槽位</button>
-      <button type="button" class="subtab-btn" data-dtab="artifacts">共享产物</button>
-      <button type="button" class="subtab-btn" data-dtab="rules">自定义规则</button>
+      <button type="button" class="subtab-btn active" data-dtab="subagents">Subagent</button>
+      <button type="button" class="subtab-btn" data-dtab="swarm">并发</button>
+      <button type="button" class="subtab-btn" data-dtab="artifacts">产物</button>
+      <button type="button" class="subtab-btn" data-dtab="rules">规则</button>
     </div>
     <div class="drawer-body scroll-y">
-      <div id="drawer-pane-swarm" class="drawer-pane"></div>
+      <div id="drawer-pane-subagents" class="drawer-pane"></div>
+      <div id="drawer-pane-swarm" class="drawer-pane hidden"></div>
       <div id="drawer-pane-artifacts" class="drawer-pane hidden"></div>
       <div id="drawer-pane-rules" class="drawer-pane hidden">
         <div class="d-section">
@@ -2765,12 +3128,8 @@
             <span>rules/AGENTS.local.md</span>
             <span id="rules-bytes" class="mono" style="font-weight:400;">0 B</span>
           </div>
-          <div class="tpl-row">
-            <button type="button" class="tpl-chip" data-rule-tpl="codex-review-dsh">Codex 审核 DSH</button>
-            <button type="button" class="tpl-chip" data-rule-tpl="worker-rules">Worker Rules</button>
-            <button type="button" class="tpl-chip" data-rule-tpl="no-push">禁止自动 git push</button>
-          </div>
-          <textarea id="rules-editor" class="rules-editor" placeholder="输入自定义局部规则（Markdown）。支持 Cmd/Ctrl+S 保存。"></textarea>
+          <div id="rules-tpl-row" class="tpl-row"></div>
+          <textarea id="rules-editor" class="rules-editor" placeholder="输入自定义规则（Markdown），或点击上方按钮一键插入。支持 Cmd/Ctrl+S 保存。"></textarea>
           <div id="rules-status" style="font-size:11.5px;color:var(--fg-2);min-height:16px;"></div>
           <div class="row-inline" style="justify-content:space-between;">
             <div class="row-inline">
@@ -2807,6 +3166,41 @@
     </div>
   </div>
 
+  <!-- Spawn Worker Modal -->
+  <div id="spawn-modal" class="modal-wrap hidden" role="dialog" aria-modal="true" aria-label="派发新成员">
+    <div class="modal-sheet" style="width:min(560px,100%);">
+      <div class="modal-head">
+        <span class="modal-title">派发新成员</span>
+        <button type="button" id="btn-spawn-close" class="icon-btn" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="spawn-modal-body" class="modal-body cfg-modal-body scroll-y"></div>
+      <div class="modal-foot">
+        <button type="button" id="btn-spawn-cancel" class="btn sm quiet">取消</button>
+        <button type="button" id="btn-spawn-submit" class="btn sm primary">派发成员</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Swarm Modal (Web mode only) -->
+  <div id="new-swarm-modal" class="modal-wrap hidden" role="dialog" aria-modal="true" aria-label="新建蜂群">
+    <div class="modal-sheet" style="width:min(460px,100%);">
+      <div class="modal-head">
+        <span class="modal-title">新建蜂群</span>
+        <button type="button" id="btn-ns-close" class="icon-btn" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="new-swarm-modal-body" class="modal-body cfg-modal-body scroll-y"></div>
+      <div class="modal-foot">
+        <button type="button" id="btn-ns-cancel" class="btn sm quiet">取消</button>
+        <button type="button" id="btn-ns-submit" class="btn sm primary">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="sw-menu" class="sw-menu hidden" role="listbox"></div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 </div>
 <!--__APP_SCRIPT__-->

@@ -6,18 +6,61 @@ const timers = { poll: null, toast: null, confirm: null, playback: null };
 const htmlCache = new WeakMap();
 const POLL_MS = 2800;
 
-const RULE_TEMPLATES = {
-  "codex-review-dsh": `## Codex 审核 DSH 产出
-- DSH 负责快速实现与测试补全；涉及跨模块边界或安全校验的改动，完成后由 Codex worker 复核 diff。
-- 复核只报真实 bug、边界遗漏和回归风险，不改无关风格。`,
+const AGENT_RULE_PRESETS = {
+  agy: `## Antigravity CLI (agy)
+- 分工：复杂推理、跨模块编码、多模型切换任务，或作为主力带队拆分子任务。
+- 权限：调研与复核用 read-only；常规改动用 workspace-write + 明确 ownedPaths；需要拆活时开 canSpawn: true；agy 无独立 CLI 禁网参数，需严格断网的任务改派其他 Agent。`,
+  codex: `## Codex (codex)
+- 分工：复杂编码、跨模块重构、疑难排错、关键改动后的 diff 复核，或作为主力带队拆活。
+- 权限：调研与复核用 read-only（pure: false 下可按需开 network: true）；写代码用 workspace-write + 互不重叠的 ownedPaths；需要拆活时开 canSpawn: true。`,
+  claude: `## Claude Code (claude)
+- 分工：架构设计、跨模块重构、疑难排错、方案文档与代码审核，或作为主力带队拆活。
+- 权限：审核与调研用 read-only；常规编码用 workspace-write + 明确 ownedPaths；需要拆活时开 canSpawn: true；不需要上网时关 network: false（会禁用 WebFetch/WebSearch）。`,
+  dsh: `## DSH (dsh)
+- 分工：目标明确、重复度高的简单脏活（批量扫描、样板修改、配置同步、补单测、写脚本、日志整理）以及实时盯日志（持续监控构建/训练/长任务日志，发现报错、卡死或完成条件后及时汇报）。
+- 权限：默认 workspace-write + 精确 ownedPaths，独立批量任务设 collab: false 提速；不支持 canSpawn；仅 danger-full-access 支持联网，离线时设 network: false 会禁用内置联网插件。`,
+  gemini: `## Gemini CLI (gemini)
+- 分工：大上下文代码阅读、文档梳理及边界清晰的专项实现或检查任务。
+- 权限：阅读与调研用 read-only（plan）；常规修改用 workspace-write（auto_edit）+ 明确 ownedPaths；默认不开 canSpawn。`,
+  opencode: `## OpenCode (opencode)
+- 分工：边界清晰、验收明确的专项实现、脚本编写与局部修改任务。
+- 权限：只读检查用 read-only（禁用编辑与命令）；常规修改用 workspace-write + 明确 ownedPaths；默认不开 canSpawn。`,
+};
+
+const COMMON_RULE_TEMPLATES = {
   "worker-rules": `## Worker Rules
-- 仅修改分配给自己的 ownedPaths；需要改外部文件前先在 #main 说明原因并等确认。
-- 汇报结论附真实命令输出或 artifact://<id>，避免粘贴大段日志刷屏。
-- 完成后在开头标注 [done]，受阻标注 [blocked]。`,
+- 仅修改分配给自己的 ownedPaths；需要改外部文件前先在 #main 说明原因并等待确认。
+- 汇报结论附真实命令输出或 artifact://<id>，避免粘贴大段日志刷屏；完成后开头标 [done]，受阻标 [blocked]。`,
   "no-push": `## 禁止自动 git push
 - 未经用户明确许可，不得执行 git push、force push、创建 PR 或发布包操作。
 - 可以执行本地 git status、git diff 和经授权的本地提交。`,
 };
+
+function buildRuleTemplate(key) {
+  if (key.startsWith("agent:")) {
+    const id = key.slice("agent:".length);
+    if (Object.hasOwn(AGENT_RULE_PRESETS, id)) return AGENT_RULE_PRESETS[id];
+    const em = state.data?.engines?.[id] || {};
+    const label = em.label || id;
+    const canSpawn = Boolean(em.capabilities?.canSpawn);
+    return `## ${label} (${id})
+- 分工：边界清晰、验收明确的专项任务（可按该工具特长补充）。
+- 权限：调研用 read-only，改代码用 workspace-write + 明确 ownedPaths；权限通过 SWARM2_SANDBOX / SWARM2_NETWORK 环境变量传入${canSpawn ? "，支持 canSpawn: true" : "，默认不开 canSpawn"}。`;
+  }
+  return COMMON_RULE_TEMPLATES[key] || "";
+}
+
+function renderRulePresetChips() {
+  const row = $("rules-tpl-row");
+  if (!row) return;
+  const engines = getVisibleEngines();
+  const chips = [
+    ...engines.map((e) => `<button type="button" class="tpl-chip" data-rule-tpl="agent:${esc(e.id)}">${esc(e.label)}</button>`),
+    `<button type="button" class="tpl-chip" data-rule-tpl="worker-rules">Worker Rules</button>`,
+    `<button type="button" class="tpl-chip" data-rule-tpl="no-push">禁止自动 git push</button>`,
+  ];
+  setHtml(row, chips.join(""));
+}
 
 const BEE_KEY_MAP = {
   A: "wingShade",
@@ -232,6 +275,8 @@ const state = {
   connecting: false,
   canCallServer: true,
   hostTheme: null,
+  transport: "mcp-app", // "mcp-app" | "http"
+  webBoot: null,
 
   data: null,
   swarm: null,
@@ -291,10 +336,21 @@ const state = {
 
   // Utility Drawer
   drawerOpen: false,
-  drawerTab: "swarm",
+  drawerTab: "subagents",
   capDraft: null,
   capEditing: false,
   capBusy: false,
+  expandedSubagents: new Set(),
+  subagentDetecting: false,
+  fetchedModels: {},
+  fetchingModels: new Set(),
+  customHarnessOpen: false,
+  workerPermOpen: false,
+  workerDraft: null,
+  spawnModalOpen: false,
+  spawnDraft: null,
+  newSwarmModalOpen: false,
+  newSwarmDraft: null,
 
   // Rules
   rules: {
@@ -333,6 +389,409 @@ function setHtml(el, html) {
   if (htmlCache.get(el) === html) return;
   htmlCache.set(el, html);
   el.innerHTML = html;
+}
+
+/* ============================
+   Unified Crisp Custom Dropdown (#sw-menu) & Switch
+   ============================ */
+const SW_CHEV_SVG = `<svg class="sw-select-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 6 8 10 12 6"/></svg>`;
+const swMenus = new Map();
+let activeSwMenu = null; // { key, triggerEl, anchorEl }
+
+function closeSwMenu() {
+  const menu = $("sw-menu");
+  if (menu) menu.classList.add("hidden");
+  if (activeSwMenu?.triggerEl) {
+    activeSwMenu.triggerEl.classList.remove("open");
+    activeSwMenu.triggerEl.setAttribute("aria-expanded", "false");
+  }
+  activeSwMenu = null;
+}
+
+function renderSwMenuOptions(menu, entry, { loading = false } = {}) {
+  if (!menu) return;
+  if (loading) {
+    menu.innerHTML = `<div class="sw-menu-empty">获取模型中…</div>`;
+    return;
+  }
+  const opts = Array.isArray(entry?.options) ? entry.options : [];
+  menu.innerHTML = opts.length
+    ? opts.map((opt, idx) => {
+        const val = String(opt.value ?? "");
+        const selected = String(entry.value ?? "") === val;
+        const optHtml = `<button type="button" class="sw-menu-opt ${selected ? "selected" : ""}" role="option" aria-selected="${selected}" data-sw-opt="${idx}">
+          <span class="sw-menu-opt-label">${esc(opt.label ?? val)}</span>
+          ${selected ? `<span class="sw-menu-opt-check" aria-hidden="true">✓</span>` : ""}
+        </button>`;
+        if (opt.removable) {
+          return `<div class="sw-menu-row ${selected ? "selected" : ""}">${optHtml}<button type="button" class="sw-menu-del" data-sw-del="${idx}" title="移除模型" aria-label="移除 ${esc(val)}">×</button></div>`;
+        }
+        return optHtml;
+      }).join("")
+    : `<div class="sw-menu-empty">${esc(entry?.emptyText || "无选项")}</div>`;
+}
+
+function liveSwAnchor(key, fallbackEl) {
+  if (fallbackEl && fallbackEl.isConnected) return fallbackEl;
+  return document.querySelector(`[data-sw-anchor="${key}"]`) || document.querySelector(`[data-sw-select="${key}"]`) || fallbackEl;
+}
+
+function positionSwMenu(menu, anchorEl, key = "") {
+  if (!menu) return;
+  const el = key ? liveSwAnchor(key, anchorEl) : anchorEl;
+  if (!el) return;
+  menu.style.visibility = "hidden";
+  menu.style.maxHeight = "260px";
+
+  const rect = el.getBoundingClientRect();
+  const minW = Math.max(Math.round(rect.width), 124);
+  const maxW = Math.max(minW, Math.min(380, window.innerWidth - 16));
+  menu.style.minWidth = `${minW}px`;
+  menu.style.maxWidth = `${maxW}px`;
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const naturalH = menu.scrollHeight + 2;
+  const spaceBelow = vh - rect.bottom - 8;
+  const spaceAbove = rect.top - 8;
+  const placeBelow = spaceBelow >= Math.min(naturalH, 160) || spaceBelow >= spaceAbove;
+  const maxH = Math.max(84, Math.min(260, placeBelow ? spaceBelow : spaceAbove));
+  menu.style.maxHeight = `${maxH}px`;
+
+  const menuH = Math.min(naturalH, maxH);
+  const menuW = Math.min(maxW, Math.max(minW, menu.offsetWidth));
+  const top = placeBelow
+    ? Math.max(8, Math.round(rect.bottom + 4))
+    : Math.max(8, Math.round(rect.top - menuH - 4));
+  const left = Math.max(8, Math.min(Math.round(rect.left), vw - menuW - 8));
+
+  menu.style.top = `${top}px`;
+  menu.style.left = `${left}px`;
+  menu.style.visibility = "visible";
+  return rect;
+}
+
+function engineForModelMenuKey(key) {
+  if (key.startsWith("hf-model:")) return key.slice("hf-model:".length);
+  if (key === "sp-model") return state.spawnDraft?.engine || null;
+  if (key === "ns-model") return state.newSwarmDraft?.defaultEngine || null;
+  return null;
+}
+
+function buildHarnessModelOptions(id) {
+  return [
+    { value: "", label: "自动" },
+    ...getCatalogModelsForEngine(id).map((o) => ({ value: o.value, label: o.value, removable: true })),
+  ];
+}
+
+function openSwMenu(key, triggerEl, anchorEl = triggerEl) {
+  const entry = swMenus.get(key);
+  const menu = $("sw-menu");
+  if (!entry || !menu || !triggerEl || triggerEl.disabled) return;
+  if (activeSwMenu && activeSwMenu.key === key && activeSwMenu.triggerEl === triggerEl) {
+    closeSwMenu();
+    return;
+  }
+  closeSwMenu();
+
+  const fetchEngineId = engineForModelMenuKey(key);
+  const needsFetch = Boolean(fetchEngineId && (!Array.isArray(state.fetchedModels[fetchEngineId]) || state.fetchedModels[fetchEngineId].length === 0));
+
+  renderSwMenuOptions(menu, entry, { loading: needsFetch });
+  menu.classList.remove("hidden");
+  const targetAnchor = anchorEl || triggerEl;
+  const rect = positionSwMenu(menu, targetAnchor);
+
+  triggerEl.classList.add("open");
+  triggerEl.setAttribute("aria-expanded", "true");
+  activeSwMenu = { key, triggerEl, anchorEl: targetAnchor, openTop: rect.top, openLeft: rect.left };
+
+  if (needsFetch) {
+    state.fetchingModels.add(fetchEngineId);
+    void callTool("app_save_harness", { action: "fetch_models", id: fetchEngineId })
+      .then((res) => {
+        if (state.data) {
+          if (res.engines) { state.data.engines = res.engines; state.data.harnesses = res.engines; }
+          if (res.models) state.data.models = res.models;
+        }
+        mergeFetchedModels(res.fetchedModels, fetchEngineId, res.catalog);
+        if (state.drawerOpen && state.drawerTab === "subagents") {
+          renderDrawerSubagentsPane(true);
+        }
+        if (activeSwMenu?.key === key) {
+          const updatedOpts = key.startsWith("hf-model:")
+            ? buildHarnessModelOptions(fetchEngineId)
+            : getCatalogModelsForEngine(fetchEngineId);
+          const curEntry = swMenus.get(key) || entry;
+          curEntry.options = updatedOpts;
+          swMenus.set(key, curEntry);
+          renderSwMenuOptions(menu, curEntry, { loading: false });
+          const nextAnchor = liveSwAnchor(key, targetAnchor);
+          const nextRect = positionSwMenu(menu, nextAnchor, key);
+          if (activeSwMenu?.key === key && nextAnchor && nextRect) {
+            activeSwMenu.anchorEl = nextAnchor;
+            activeSwMenu.openTop = nextRect.top;
+            activeSwMenu.openLeft = nextRect.left;
+          }
+        }
+      })
+      .catch((err) => {
+        if (activeSwMenu?.key === key) {
+          const curEntry = swMenus.get(key) || entry;
+          renderSwMenuOptions(menu, curEntry, { loading: false });
+          const nextAnchor = liveSwAnchor(key, targetAnchor);
+          const nextRect = positionSwMenu(menu, nextAnchor, key);
+          if (activeSwMenu?.key === key && nextAnchor && nextRect) {
+            activeSwMenu.anchorEl = nextAnchor;
+            activeSwMenu.openTop = nextRect.top;
+            activeSwMenu.openLeft = nextRect.left;
+          }
+        }
+        showToast(err instanceof Error ? err.message : String(err), true);
+      })
+      .finally(() => {
+        state.fetchingModels.delete(fetchEngineId);
+        if (state.drawerOpen && state.drawerTab === "subagents") renderDrawerSubagentsPane(true);
+        if (state.spawnModalOpen) renderSpawnModal(true);
+        if (state.inspectorOpen) renderWorkerInspectorHeader();
+        if (activeSwMenu?.key === key) {
+          const nextAnchor = liveSwAnchor(key, targetAnchor);
+          const nextRect = positionSwMenu(menu, nextAnchor, key);
+          if (activeSwMenu?.key === key && nextAnchor && nextRect) {
+            activeSwMenu.anchorEl = nextAnchor;
+            activeSwMenu.openTop = nextRect.top;
+            activeSwMenu.openLeft = nextRect.left;
+          }
+        }
+      });
+  }
+}
+
+function swSelectHtml({ key, value, options, placeholder = "请选择", sm = false, ghost = false, full = false, disabled = false, id = "", title = "" }) {
+  const list = Array.isArray(options) ? options : [];
+  swMenus.set(key, { value: value ?? "", options: list });
+  const matched = list.find((o) => String(o.value ?? "") === String(value ?? ""));
+  const label = matched ? (matched.label ?? matched.value) : (value || placeholder);
+  const cls = ["sw-select", sm ? "sm" : "", ghost ? "ghost" : "", full ? "full" : ""].filter(Boolean).join(" ");
+  const isOpen = activeSwMenu?.key === key;
+  return `<button type="button"${id ? ` id="${esc(id)}"` : ""} class="${cls}${isOpen ? " open" : ""}" data-sw-select="${esc(key)}" aria-haspopup="listbox" aria-expanded="${isOpen}"${disabled ? " disabled" : ""}${title ? ` title="${esc(title)}"` : ""}>
+    <span class="sw-select-label">${esc(label)}</span>${SW_CHEV_SVG}
+  </button>`;
+}
+
+function swComboHtml({ key, inputId = "", inputAttr = "", value = "", options = [], placeholder = "", mono = true, emptyText = "" }) {
+  const list = Array.isArray(options) ? options : [];
+  swMenus.set(key, { value: value ?? "", options: list, emptyText });
+  return `<div class="sw-combo" data-sw-anchor="${esc(key)}">
+    <input type="text"${inputId ? ` id="${esc(inputId)}"` : ""} ${inputAttr}${mono ? ' class="mono"' : ""} value="${esc(value)}" placeholder="${esc(placeholder)}" autocomplete="off" />
+    <button type="button" class="sw-combo-btn" data-sw-select="${esc(key)}" data-sw-anchor-btn="${esc(key)}" aria-label="展开选项" aria-haspopup="listbox" aria-expanded="${activeSwMenu?.key === key}">${SW_CHEV_SVG}</button>
+  </div>`;
+}
+
+function swSwitchHtml({ checked = false, label = "", disabled = false, id = "", dataAttr = "", title = "", ariaLabel = "" }) {
+  return `<button type="button" role="switch"${id ? ` id="${esc(id)}"` : ""} ${dataAttr} class="sw-switch" aria-checked="${checked ? "true" : "false"}"${disabled ? " disabled" : ""}${title ? ` title="${esc(title)}"` : ""}${ariaLabel ? ` aria-label="${esc(ariaLabel)}"` : ""}>
+    <span class="sw-switch-track" aria-hidden="true"><span class="sw-switch-thumb"></span></span>
+    ${label ? `<span>${esc(label)}</span>` : ""}
+  </button>`;
+}
+
+const SANDBOX_LABELS = { "read-only": "只读", "workspace-write": "可写", "danger-full-access": "完全权限" };
+const sandboxLabel = (s) => SANDBOX_LABELS[s] || s;
+const SANDBOX_OPTS = [
+  { value: "read-only", label: "只读" },
+  { value: "workspace-write", label: "可写" },
+  { value: "danger-full-access", label: "完全权限" },
+];
+const EFFORT_OPTS = ["low", "medium", "high", "xhigh", "max"].map((v) => ({ value: v, label: v }));
+
+function getVisibleEngines({ includeId = null } = {}) {
+  return getEngineList().filter((e) => e.registered === true || (includeId && e.id === includeId));
+}
+
+function handleSwMenuSelect(key, value) {
+  if (key === "web-swarm") {
+    if (!value) return;
+    state.explicitSwarmId = value;
+    if (state.transport === "http") {
+      try {
+        const u = new URL(location.href);
+        u.searchParams.set("swarmId", value);
+        history.replaceState(null, "", u.toString());
+      } catch {}
+    }
+    void refreshState({ silent: false });
+    return;
+  }
+  if (key === "pb-pacing") {
+    state.pbPacing = value;
+    updatePlaybackControls();
+    return;
+  }
+  if (key === "pb-speed") {
+    state.pbSpeed = Number(value) || 1;
+    updatePlaybackControls();
+    return;
+  }
+  if (key === "tier") {
+    void changeTier(value);
+    return;
+  }
+  if (key.startsWith("hf-effort:")) {
+    const id = key.slice("hf-effort:".length);
+    state.harnessEffortDrafts = state.harnessEffortDrafts || {};
+    state.harnessEffortDrafts[id] = value;
+    renderDrawerSubagentsPane(true);
+    return;
+  }
+  if (key.startsWith("hf-sandbox:")) {
+    const id = key.slice("hf-sandbox:".length);
+    state.harnessDrafts = state.harnessDrafts || {};
+    const cur = state.harnessDrafts[id] || {};
+    const next = { ...cur, defaultSandbox: value };
+    if (value === "danger-full-access") next.defaultNetwork = true;
+    else if (id === "dsh") next.defaultNetwork = false;
+    state.harnessDrafts[id] = next;
+    renderDrawerSubagentsPane(true);
+    return;
+  }
+  if (key.startsWith("hf-model:")) {
+    const id = key.slice("hf-model:".length);
+    state.harnessDrafts = state.harnessDrafts || {};
+    state.harnessDrafts[id] = { ...(state.harnessDrafts[id] || {}), defaultModel: String(value ?? "") };
+    const nextEffs = getEffortsForModel(id, String(value ?? ""));
+    if (nextEffs.length && state.harnessEffortDrafts && !nextEffs.includes(state.harnessEffortDrafts[id])) {
+      state.harnessEffortDrafts[id] = pickDefaultEffort(id, String(value ?? ""), nextEffs);
+    }
+    renderDrawerSubagentsPane(true);
+    return;
+  }
+  if (key === "ch-prompt-mode") {
+    state.customDraft = { ...(state.customDraft || {}), promptMode: value };
+    renderDrawerSubagentsPane(true);
+    return;
+  }
+  if (key === "ch-output-mode") {
+    state.customDraft = { ...(state.customDraft || {}), outputMode: value };
+    renderDrawerSubagentsPane(true);
+    return;
+  }
+  if (key === "worker-engine") {
+    const m = findMember(state.selectedWorker);
+    if (!m) return;
+    if (!state.workerDraft) state.workerDraft = makeWorkerDraftFromMember(m);
+    state.workerDraft.engine = value;
+    const models = getModelsForEngine(value);
+    state.workerDraft.model = models[0]?.id || "";
+    state.workerDraft.effort = models[0]?.defaultEffort || "medium";
+    if (!state.data?.engines?.[value]?.capabilities?.canSpawn) state.workerDraft.canSpawn = false;
+    if (value === "dsh" && state.workerDraft.sandbox !== "danger-full-access") state.workerDraft.network = false;
+    state.workerPermOpen = true;
+    renderWorkerInspectorHeader();
+    return;
+  }
+  if (key === "worker-model") {
+    const m = findMember(state.selectedWorker);
+    if (!m) return;
+    const models = getModelsForEngine(state.workerDraft?.engine || m.engine);
+    const picked = models.find((x) => x.id === value);
+    const effort = picked?.efforts?.includes(m.effort) ? m.effort : (picked?.defaultEffort || "medium");
+    if (state.workerPermOpen || (state.workerDraft && state.workerDraft.engine !== normalizeEngine(m.engine))) {
+      if (!state.workerDraft) state.workerDraft = makeWorkerDraftFromMember(m);
+      state.workerDraft.model = value;
+      state.workerDraft.effort = effort;
+      renderWorkerInspectorHeader();
+    } else {
+      void workerAction("model", m.name, { model: value, effort });
+    }
+    return;
+  }
+  if (key === "worker-effort") {
+    const m = findMember(state.selectedWorker);
+    if (!m) return;
+    if (state.workerPermOpen || (state.workerDraft && state.workerDraft.engine !== normalizeEngine(m.engine))) {
+      if (!state.workerDraft) state.workerDraft = makeWorkerDraftFromMember(m);
+      state.workerDraft.effort = value;
+      renderWorkerInspectorHeader();
+    } else {
+      void workerAction("model", m.name, { model: m.resolvedModel || m.model, effort: value });
+    }
+    return;
+  }
+  if (key === "worker-sandbox") {
+    const m = findMember(state.selectedWorker);
+    if (!m) return;
+    if (!state.workerDraft) state.workerDraft = makeWorkerDraftFromMember(m);
+    state.workerDraft.sandbox = value;
+    if (value === "danger-full-access") state.workerDraft.network = true;
+    else if (state.workerDraft.engine === "dsh") state.workerDraft.network = false;
+    renderWorkerInspectorHeader();
+    return;
+  }
+  if (key === "sp-engine" && state.spawnDraft) {
+    const em = state.data?.engines?.[value] || {};
+    const pol = state.swarm?.effectivePolicy || state.data?.globalPolicy || {};
+    const models = getModelsForEngine(value);
+    const nextModel = em.defaultModel || models[0]?.id || "";
+    const nextSandbox = em.defaultSandbox || pol.defaultSandbox || "read-only";
+    const nextEffs = getEffortsForModel(value, nextModel);
+    const defNet = em.defaultNetwork !== null && em.defaultNetwork !== undefined ? Boolean(em.defaultNetwork) : (nextSandbox === "danger-full-access" ? true : Boolean(pol.defaultNetwork));
+    const defCollab = em.defaultCollab !== null && em.defaultCollab !== undefined ? Boolean(em.defaultCollab) : (pol.defaultCollab !== false);
+    state.spawnDraft.engine = value;
+    state.spawnDraft.model = nextModel;
+    state.spawnDraft.effort = nextEffs.includes(em.defaultEffort) ? em.defaultEffort : (pickDefaultEffort(value, nextModel, nextEffs) || "medium");
+    state.spawnDraft.sandbox = nextSandbox;
+    state.spawnDraft.network = (value === "dsh" && nextSandbox !== "danger-full-access") ? false : defNet;
+    state.spawnDraft.collab = defCollab;
+    state.spawnDraft.canSpawn = Boolean(pol.defaultCanSpawn && em.capabilities?.canSpawn && value !== "dsh");
+    renderSpawnModal(true);
+    return;
+  }
+  if (key === "sp-model" && state.spawnDraft) {
+    state.spawnDraft.model = value;
+    const effs = getEffortsForModel(state.spawnDraft.engine, value);
+    if (effs.length && !effs.includes(state.spawnDraft.effort)) {
+      state.spawnDraft.effort = pickDefaultEffort(state.spawnDraft.engine, value, effs);
+    }
+    renderSpawnModal(true);
+    return;
+  }
+  if (key === "sp-effort" && state.spawnDraft) {
+    state.spawnDraft.effort = value;
+    renderSpawnModal(true);
+    return;
+  }
+  if (key === "sp-model" && state.spawnDraft) {
+    state.spawnDraft.model = value;
+    const inp = $("sp-model");
+    if (inp) inp.value = value;
+    return;
+  }
+  if (key === "sp-sandbox" && state.spawnDraft) {
+    state.spawnDraft.sandbox = value;
+    if (value === "danger-full-access") state.spawnDraft.network = true;
+    else if (state.spawnDraft.engine === "dsh") state.spawnDraft.network = false;
+    renderSpawnModal(true);
+    return;
+  }
+  if (key === "sp-workspace" && state.spawnDraft) {
+    state.spawnDraft.workspace = value;
+    renderSpawnModal(true);
+    return;
+  }
+  if (key === "ns-engine" && state.newSwarmDraft) {
+    state.newSwarmDraft.title = $("ns-title")?.value || "";
+    state.newSwarmDraft.cwd = $("ns-cwd")?.value || "";
+    state.newSwarmDraft.defaultEngine = value;
+    state.newSwarmDraft.defaultModel = "";
+    renderNewSwarmModal();
+    return;
+  }
+  if (key === "ns-model" && state.newSwarmDraft) {
+    state.newSwarmDraft.defaultModel = value;
+    const inp = $("ns-model");
+    if (inp) inp.value = value;
+  }
 }
 
 function showToast(msg, isError = false, durationMs = null) {
@@ -488,9 +947,26 @@ function stripMarkdownPreview(str) {
     .trim();
 }
 
-const normalizeEngine = (e) => (String(e || "codex").toLowerCase() === "dsh" ? "dsh" : "codex");
-const engineLabel = (e) => (normalizeEngine(e) === "dsh" ? "DSH" : "Codex");
-const engineTag = (e, role) => (role === "coordinator" ? "" : `<span class="engine-tag ${normalizeEngine(e)}">${engineLabel(e)}</span>`);
+const BUILTIN_ENGINE_LABELS = { agy: "Antigravity CLI", codex: "Codex", claude: "Claude Code", dsh: "DSH", gemini: "Gemini CLI", opencode: "OpenCode" };
+const BUILTIN_ENGINE_CLASSES = new Set(["agy", "codex", "claude", "dsh", "gemini", "opencode"]);
+const ENGINE_MONOGRAMS = { agy: "A", codex: "C", claude: "Cl", dsh: "D", gemini: "G", opencode: "O" };
+const normalizeEngine = (e) => String(e || "codex").trim().toLowerCase() || "codex";
+const engineClass = (e) => {
+  const k = normalizeEngine(e);
+  return BUILTIN_ENGINE_CLASSES.has(k) ? k : "custom";
+};
+const engineLabel = (e) => {
+  const k = normalizeEngine(e);
+  return state.data?.engines?.[k]?.label || BUILTIN_ENGINE_LABELS[k] || k;
+};
+const engineMonogram = (e) => {
+  const k = normalizeEngine(e?.id || e);
+  if (ENGINE_MONOGRAMS[k]) return ENGINE_MONOGRAMS[k];
+  const src = String(e?.label || k).trim();
+  return src ? src[0].toUpperCase() : "?";
+};
+const engineTag = (e, role) => (role === "coordinator" ? "" : `<span class="engine-tag ${esc(engineClass(e))}">${esc(engineLabel(e))}</span>`);
+const getEngineList = () => Object.values(state.data?.engines || {}).filter((e) => e && e.id);
 
 function postMentionsMemberForPlayback(p, m) {
   if (!p || !m) return false;
@@ -667,7 +1143,7 @@ function getPermissionChips(m, { compact = false } = {}) {
   } else {
     chips.push(`<span class="chip">RO</span>`);
   }
-  if (m.network === true && sandbox !== "danger-full-access") {
+  if (m.network === true) {
     chips.push(`<span class="chip info" title="允许网络访问">NET</span>`);
   }
   if (m.queueInfo?.reason === "path_lock_conflict") {
@@ -954,6 +1430,27 @@ function parseToolResult(res) {
 }
 
 async function callTool(name, args = {}) {
+  if (state.transport === "http") {
+    const token = state.webBoot?.token || "";
+    const resp = await fetch("/api/tool", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Swarm2-Token": token,
+      },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    let payload = null;
+    try { payload = await resp.json(); } catch {}
+    if (!resp.ok || !payload?.ok) {
+      throw new Error(payload?.error || `HTTP ${resp.status}`);
+    }
+    if (payload.structuredContent != null) return payload.structuredContent;
+    if (payload.text) {
+      try { return JSON.parse(payload.text); } catch { return { text: payload.text }; }
+    }
+    return null;
+  }
   if (!app || !state.connected || !state.canCallServer) throw new Error("未连接到 MCP 服务");
   return parseToolResult(await app.callServerTool({ name, arguments: args }));
 }
@@ -990,6 +1487,9 @@ function ingestState(data) {
   if (!data || typeof data !== "object") return;
   const prevSwarmId = currentSwarmId();
   state.data = data;
+  if (data.fetchedModels && typeof data.fetchedModels === "object") {
+    state.fetchedModels = { ...state.fetchedModels, ...data.fetchedModels };
+  }
   if (data.contextId) state.contextId = data.contextId;
   else if (data.selectionSource === "unbound" && !state.explicitSwarmId) state.contextId = null;
   if (data.selectionSource === "explicit" && data.selectedSwarmId && !state.explicitSwarmId) {
@@ -1042,13 +1542,15 @@ function ingestState(data) {
 }
 
 async function refreshState({ silent = false } = {}) {
-  if (!app || !state.connected || !state.canCallServer) return;
+  if (!state.connected || !state.canCallServer) return;
+  if (state.transport === "mcp-app" && !app) return;
   const reqSeq = ++seqs.state;
   if (!silent) state.refreshing = true;
   try {
     const args = {};
     if (state.contextId) args.contextId = state.contextId;
     if (state.explicitSwarmId) args.swarmId = state.explicitSwarmId;
+    if (state.transport === "http" && !state.explicitSwarmId) args.fallbackLatest = true;
     const data = await callTool("app_get_state", args);
     if (reqSeq !== seqs.state) return;
     ingestState(data);
@@ -1163,7 +1665,7 @@ async function loadRules({ silent = false } = {}) {
   try {
     const res = await callTool("app_get_rules", {});
     if (reqSeq !== seqs.rules) return;
-    const content = String(res?.content ?? res?.body ?? res?.text ?? "");
+    const content = String(res?.body ?? res?.content ?? res?.text ?? "");
     state.rules.loaded = true;
     state.rules.path = res?.path || res?.file || "rules/AGENTS.local.md";
     state.rules.savedContent = content;
@@ -1223,7 +1725,6 @@ async function resetRules() {
     if (ed) ed.value = "";
     state.rules.status = "已重置为空";
     showToast("已重置自定义规则");
-    void loadRules({ silent: true });
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), true);
   } finally {
@@ -1256,6 +1757,8 @@ function openWorker(name, tab = null) {
   if (changed) {
     state.workerDetail = null;
     state.workerError = null;
+    state.workerPermOpen = false;
+    state.workerDraft = null;
   }
   state.view = "members";
   stopPlayback();
@@ -1266,6 +1769,8 @@ function openWorker(name, tab = null) {
 
 function closeInspector() {
   state.inspectorOpen = false;
+  state.workerPermOpen = false;
+  state.workerDraft = null;
   renderMembers();
   renderWorkerInspectorHeader();
 }
@@ -1308,10 +1813,14 @@ function openDrawer(tab = null) {
     void refreshState({ silent: true });
   }
   if (state.drawerTab === "rules" && !state.rules.loaded) void loadRules({ silent: false });
+  if (state.drawerTab === "subagents") {
+    void refreshHarnesses({ fresh: true, silent: true });
+  }
 }
 
 function closeDrawer() {
   state.drawerOpen = false;
+  closeSwMenu();
   clearConfirm();
   renderDrawer();
 }
@@ -1606,27 +2115,169 @@ function updatePlaybackControls() {
   if (exportBtn && targetHost && exportBtn.parentElement !== targetHost) {
     targetHost.appendChild(exportBtn);
   }
+  const paceWrap = $("pb-pacing-wrap");
+  if (paceWrap) {
+    setHtml(paceWrap, swSelectHtml({
+      key: "pb-pacing",
+      value: state.pbPacing,
+      options: [{ value: "even", label: "匀速回放" }, { value: "real", label: "按时间间隔" }],
+      ghost: true,
+    }));
+  }
+  const spdWrap = $("pb-speed-wrap");
+  if (spdWrap) {
+    setHtml(spdWrap, swSelectHtml({
+      key: "pb-speed",
+      value: String(state.pbSpeed),
+      options: ["0.5", "1", "2", "4"].map((v) => ({ value: v, label: `${v}×` })),
+      ghost: true,
+    }));
+  }
 }
 
 /* ============================
    Models Normalization
    ============================ */
+function getSelectedModelsForEngine(engine) {
+  const e = normalizeEngine(engine);
+  const em = state.data?.engines?.[e];
+  const hidden = new Set(Array.isArray(em?.hiddenModels) ? em.hiddenModels : []);
+  const rawList = [
+    ...(Array.isArray(em?.extraModels) ? em.extraModels : []),
+    ...(!em?.builtin && Array.isArray(em?.customSpec?.models) ? em.customSpec.models : []),
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const s of rawList) {
+    const id = String(s || "").trim();
+    if (!id || seen.has(id) || hidden.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label: id });
+  }
+  return out;
+}
+
+function getCatalogModelsForEngine(engine) {
+  const e = normalizeEngine(engine);
+  const em = state.data?.engines?.[e];
+  const hidden = new Set(Array.isArray(em?.hiddenModels) ? em.hiddenModels : []);
+  const rawFetched = Array.isArray(state.fetchedModels?.[e]) ? state.fetchedModels[e] : [];
+  const seen = new Set();
+  const out = [];
+  const push = (item) => {
+    const id = typeof item === "string" ? item.trim() : String(item?.slug || item?.id || "").trim();
+    if (!id || seen.has(id) || hidden.has(id)) return;
+    seen.add(id);
+    out.push({ value: id, label: id });
+  };
+  rawFetched.forEach(push);
+  getSelectedModelsForEngine(e).forEach((m) => push(m.id));
+  if (em?.defaultModel) push(em.defaultModel);
+  return out;
+}
+
+const BAKED_EFFORT_RE = /-(none|low|medium|high|xhigh|max)$/i;
+
+function getEffortsForModel(engine, modelId) {
+  const e = normalizeEngine(engine);
+  const id = String(modelId || "").trim();
+
+  const lookup = (arr) => {
+    if (!Array.isArray(arr)) return null;
+    return arr.find((item) => {
+      if (!item || typeof item === "string") return false;
+      const slug = String(item.slug || item.id || item.model || item.name || "").trim();
+      return slug === id;
+    }) || null;
+  };
+  const extract = (item) => {
+    if (!item) return null;
+    const raw = item.supportedReasoningEfforts ?? item.reasoningLevels ?? item.supportedEfforts ?? item.efforts;
+    if (!Array.isArray(raw)) return null;
+    return raw.map((x) => (typeof x === "string" ? x : (x?.reasoningEffort || x?.effort || x?.id || x?.value || ""))).filter(Boolean);
+  };
+
+  if (id) {
+    const hit = lookup(state.fetchedModels?.[e]) || lookup(state.data?.models?.[e]);
+    const hitEffs = extract(hit);
+    if (hitEffs !== null) return hitEffs;
+    if (BAKED_EFFORT_RE.test(id)) return [];
+    if (e === "claude") return /haiku/i.test(id) ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh", "max"];
+    return [];
+  }
+
+  if (e === "claude") return ["low", "medium", "high", "xhigh", "max"];
+  if (e === "codex") {
+    const list = Array.isArray(state.fetchedModels?.codex) && state.fetchedModels.codex.length
+      ? state.fetchedModels.codex
+      : (Array.isArray(state.data?.models?.codex) ? state.data.models.codex : []);
+    const def = list.find((m) => m?.isDefault) || list[0];
+    const defEffs = extract(def);
+    return defEffs && defEffs.length ? defEffs : ["low", "medium", "high", "xhigh"];
+  }
+  return [];
+}
+
+function pickDefaultEffort(engine, modelId, efforts) {
+  if (!Array.isArray(efforts) || !efforts.length) return "";
+  const e = normalizeEngine(engine);
+  const id = String(modelId || "").trim();
+  if (id) {
+    const findIn = (arr) => Array.isArray(arr)
+      ? arr.find((item) => item && typeof item !== "string" && String(item.slug || item.id || item.model || item.name || "").trim() === id) || null
+      : null;
+    const hit = findIn(state.fetchedModels?.[e]) || findIn(state.data?.models?.[e]);
+    const hinted = hit?.defaultReasoningEffort || hit?.defaultEffort;
+    if (hinted && efforts.includes(hinted)) return hinted;
+  }
+  if (efforts.includes("medium")) return "medium";
+  if (efforts.includes("high")) return "high";
+  return efforts.find((x) => x !== "off" && x !== "none") || efforts[0];
+}
+
 function getModelsForEngine(engine) {
   const e = normalizeEngine(engine);
-  const raw = state.data?.models?.[e];
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
+  const selected = getSelectedModelsForEngine(e);
+  const fetched = Array.isArray(state.fetchedModels?.[e]) ? state.fetchedModels[e] : [];
+  const raw = selected.length > 0 ? selected.map((m) => m.id) : (fetched.length > 0 ? fetched : state.data?.models?.[e]);
+  const engineMeta = state.data?.engines?.[e];
+  const hidden = new Set(Array.isArray(engineMeta?.hiddenModels) ? engineMeta.hiddenModels : []);
+  const seen = new Set();
+  const list = [];
+  const pushItem = (item) => {
     if (typeof item === "string") {
-      return { id: item, label: item, efforts: e === "codex" ? ["low", "medium", "high"] : ["low", "medium", "high", "max"] };
+      const id = item.trim();
+      if (!id || seen.has(id) || hidden.has(id)) return;
+      seen.add(id);
+      list.push({ id, label: id, efforts: getEffortsForModel(e, id), defaultEffort: engineMeta?.defaultEffort || "medium" });
+      return;
     }
-    const id = item.id || item.model || item.name || "";
-    const label = item.displayName || item.label || item.title || id;
-    const rawEff = item.supportedReasoningEfforts || item.supportedEfforts || item.efforts;
-    let efforts = Array.isArray(rawEff) && rawEff.length > 0
-      ? rawEff.map((x) => (typeof x === "string" ? x : (x?.reasoningEffort || x?.id || x?.value || ""))).filter(Boolean)
-      : (e === "codex" ? ["low", "medium", "high"] : ["low", "medium", "high", "max"]);
-    return { id, label, efforts, defaultEffort: item.defaultReasoningEffort || item.defaultEffort || efforts[0] || "medium" };
-  }).filter((m) => m.id);
+    const id = String(item?.slug || item?.id || item?.model || item?.name || "").trim();
+    if (!id || seen.has(id) || hidden.has(id)) return;
+    seen.add(id);
+    const label = item.displayName || item.label || item.name || item.title || id;
+    const rawEff = item.supportedReasoningEfforts ?? item.reasoningLevels ?? item.supportedEfforts ?? item.efforts;
+    const efforts = BAKED_EFFORT_RE.test(id)
+      ? []
+      : (Array.isArray(rawEff)
+          ? rawEff.map((x) => (typeof x === "string" ? x : (x?.reasoningEffort || x?.effort || x?.id || x?.value || ""))).filter(Boolean)
+          : getEffortsForModel(e, id));
+    const pickedDef = item.defaultReasoningEffort || item.defaultEffort;
+    const defEff = (pickedDef && efforts.includes(pickedDef))
+      ? pickedDef
+      : (engineMeta?.defaultEffort && efforts.includes(engineMeta.defaultEffort)
+          ? engineMeta.defaultEffort
+          : (pickDefaultEffort(e, id, efforts) || "medium"));
+    list.push({ id, label, efforts, defaultEffort: defEff });
+  };
+  if (Array.isArray(raw)) raw.forEach(pushItem);
+  if (engineMeta?.defaultModel) pushItem(engineMeta.defaultModel);
+  if (Array.isArray(engineMeta?.extraModels)) engineMeta.extraModels.forEach(pushItem);
+  if (engineMeta?.defaultModel) {
+    const idx = list.findIndex((m) => m.id === engineMeta.defaultModel);
+    if (idx > 0) list.unshift(list.splice(idx, 1)[0]);
+  }
+  return list;
 }
 
 /* ============================
@@ -1688,6 +2339,31 @@ function renderHeader() {
     alertDot.classList.toggle("danger", alertLvl === "danger");
   }
   $("btn-drawer")?.classList.toggle("active", state.drawerOpen);
+
+  // Web-only header swarm switcher & theme toggle (never shown in Antigravity MCP App mode)
+  const webCtrl = $("web-hdr-controls");
+  if (webCtrl) {
+    const isWeb = state.transport === "http";
+    webCtrl.classList.toggle("hidden", !isWeb);
+    if (isWeb) {
+      const wrap = $("web-swarm-select-wrap");
+      const swarms = Array.isArray(state.data?.swarms) ? state.data.swarms : [];
+      const curId = currentSwarmId() || "";
+      if (wrap) {
+        setHtml(wrap, swSelectHtml({
+          key: "web-swarm",
+          id: "web-swarm-select",
+          value: curId,
+          placeholder: "暂无蜂群",
+          sm: true,
+          disabled: swarms.length === 0,
+          options: swarms.map((sw) => ({ value: sw.swarmId, label: `${sw.title} (${sw.liveCount})` })),
+        }));
+      }
+      const themeBtn = $("btn-web-theme");
+      if (themeBtn) themeBtn.textContent = document.documentElement.dataset.theme === "dark" ? "☀" : "☾";
+    }
+  }
 
   $("view-overview")?.classList.toggle("hidden", state.view !== "overview");
   $("view-board")?.classList.toggle("hidden", state.view !== "board");
@@ -2324,28 +3000,97 @@ function renderWorkerInspectorHeader() {
 
   const k = memberStateKey(m);
   const isCoord = m.role === "coordinator";
-  const canInterrupt = !isCoord && !m.killed && (k === "working" || k === "retrying");
+  const isBusy = !isCoord && !m.killed && (k === "working" || k === "retrying");
+  const canInterrupt = isBusy;
   const killConfirmed = isConfirmed("kill", m.name);
-  const models = getModelsForEngine(m.engine);
-  const currentModel = m.resolvedModel || m.model || (models[0]?.id || "");
-  const matchedModel = models.find((x) => x.id === currentModel || x.label === currentModel) || models[0];
-  const efforts = matchedModel?.efforts || ["low", "medium", "high"];
-  const currentEffort = m.effort || matchedModel?.defaultEffort || efforts[0] || "medium";
+  const draft = state.workerDraft?.name === m.name ? state.workerDraft : null;
+  const viewEngine = draft ? draft.engine : normalizeEngine(m.engine);
+  const models = getModelsForEngine(viewEngine);
+  const currentModel = draft ? draft.model : (m.resolvedModel || m.model || (models[0]?.id || ""));
+  const efforts = getEffortsForModel(viewEngine, currentModel);
+  const currentEffort = draft ? draft.effort : (m.effort || (efforts.includes("medium") ? "medium" : (efforts[0] || "medium")));
+  const engineList = getVisibleEngines({ includeId: viewEngine });
   const tok = getMemberUsageTokens(m);
+  const targetEngineMeta = state.data?.engines?.[viewEngine] || {};
+  const canSpawnCap = Boolean(targetEngineMeta.capabilities?.canSpawn);
+  const viewSandbox = draft ? draft.sandbox : (m.sandbox || "read-only");
+  const viewNetwork = draft ? draft.network : Boolean(m.network);
+  const viewCollab = draft ? draft.collab : (m.collab !== false);
+  const viewCanSpawn = draft ? draft.canSpawn : Boolean(m.canSpawn);
+  const viewOwned = draft ? draft.ownedPathsText : (Array.isArray(m.ownedPaths) ? m.ownedPaths.join(", ") : "");
+  const viewChannels = draft ? draft.channels : (Array.isArray(m.channels) ? m.channels : ["main"]);
+  const allChannels = getChannels().filter((c) => !c.archived);
 
-  const controlsHtml = !isCoord && !m.killed && models.length > 0 ? `
+  const modelOpts = models.map((mod) => ({ value: mod.id, label: mod.id }));
+  if (currentModel && !modelOpts.some((x) => x.value === currentModel)) {
+    modelOpts.unshift({ value: currentModel, label: currentModel });
+  }
+  const pure = Boolean(m.pure);
+  const controlsHtml = !isCoord && !m.killed ? `
     <div class="ins-controls">
-      <label class="ctrl-label">模型
-        <select class="select-sm" data-worker-model="${esc(m.name)}" ${state.busyAction ? "disabled" : ""}>
-          ${models.map((mod) => `<option value="${esc(mod.id)}" ${mod.id === currentModel ? "selected" : ""}>${esc(mod.label)}</option>`).join("")}
-        </select>
-      </label>
-      <label class="ctrl-label">推理
-        <select class="select-sm" data-worker-effort="${esc(m.name)}" ${state.busyAction ? "disabled" : ""}>
-          ${efforts.map((ef) => `<option value="${esc(ef)}" ${ef === currentEffort ? "selected" : ""}>${esc(ef)}</option>`).join("")}
-        </select>
-      </label>
-    </div>` : "";
+      <div class="ctrl-label">Subagent ${swSelectHtml({
+        key: "worker-engine",
+        value: viewEngine,
+        options: engineList.map((e) => ({ value: e.id, label: e.label })),
+        sm: true,
+        disabled: state.busyAction || isBusy || pure,
+        title: pure ? "纯执行 worker 不支持切换 Subagent" : "",
+      })}</div>
+      <div class="ctrl-label">模型 ${swSelectHtml({
+        key: "worker-model",
+        value: currentModel,
+        placeholder: "默认",
+        options: modelOpts,
+        sm: true,
+        disabled: state.busyAction || isBusy,
+      })}</div>
+      ${efforts.length > 0 ? `<div class="ctrl-label">推理强度 ${swSelectHtml({
+        key: "worker-effort",
+        value: efforts.includes(currentEffort) ? currentEffort : efforts[0],
+        options: efforts.map((ef) => ({ value: ef, label: ef })),
+        sm: true,
+        disabled: state.busyAction || isBusy,
+      })}</div>` : ""}
+      <button type="button" class="btn sm ${state.workerPermOpen ? "primary" : "quiet"}" data-toggle-worker-perm="${esc(m.name)}" ${isBusy ? "disabled" : ""}>权限 ${state.workerPermOpen ? "▴" : "▾"}</button>
+    </div>
+    ${isBusy ? `<div style="font-size:11px;color:var(--fg-2);margin-top:2px;">运行中，请先中断再修改配置</div>` : ""}
+    ${state.workerPermOpen && !isBusy ? `
+      <div class="ins-perm-panel">
+        <div class="cfg-grid">
+          <div class="cfg-field">
+            <label>自定义模型</label>
+            <input type="text" class="mono" data-wdraft="model" value="${esc(draft ? draft.model : (m.model || ""))}" placeholder="留空用上方选择" />
+          </div>
+          <div class="cfg-field">
+            <label>权限模式</label>
+            ${swSelectHtml({ key: "worker-sandbox", value: viewSandbox, options: SANDBOX_OPTS, full: true })}
+          </div>
+          ${viewSandbox !== "read-only" ? `
+            <div class="cfg-field full">
+              <label>可写路径</label>
+              <input type="text" data-wdraft="ownedPathsText" class="mono" value="${esc(viewOwned)}" placeholder="src/api, tests/api（留空 = 全部）" />
+            </div>` : ""}
+        </div>
+        <div class="cfg-checks">
+          ${swSwitchHtml({ checked: viewNetwork, label: "联网", disabled: viewEngine === "dsh" && viewSandbox !== "danger-full-access", dataAttr: 'data-wdraft-toggle="network"' })}
+          ${swSwitchHtml({ checked: viewCollab, label: "看板协作", disabled: Boolean(m.pure), dataAttr: 'data-wdraft-toggle="collab"' })}
+          ${swSwitchHtml({ checked: viewCanSpawn, label: "派发子任务", disabled: !canSpawnCap, dataAttr: 'data-wdraft-toggle="canSpawn"' })}
+        </div>
+        ${allChannels.length > 1 ? `
+          <div class="chip-row">
+            <span style="font-size:11px;color:var(--fg-2);">频道</span>
+            ${allChannels.map((c) => {
+              const active = viewChannels.includes(c.name);
+              return `<button type="button" class="chip-toggle ${active ? "active" : ""}" data-wdraft-ch="${esc(c.name)}" ${c.name === "main" ? "disabled" : ""}>#${esc(c.name)}</button>`;
+            }).join("")}
+          </div>` : ""}
+        ${viewNetwork && viewSandbox !== "read-only" && viewCollab ? `<div class="ins-banner warning">已同时开启联网、写入和看板协作。</div>` : ""}
+        ${viewEngine === "dsh" && viewNetwork && viewSandbox !== "danger-full-access" ? `<div class="ins-banner warning">DSH 仅在完全权限下支持联网。</div>` : ""}
+        <div class="row-inline" style="justify-content:flex-end;">
+          <button type="button" class="btn sm quiet" data-cancel-worker-cfg>取消</button>
+          <button type="button" class="btn sm primary" data-save-worker-cfg="${esc(m.name)}" ${state.busyAction ? "disabled" : ""}>保存</button>
+        </div>
+      </div>` : ""}` : "";
 
   const errHtml = m.lastError ? `<div class="ins-banner danger">${esc(fmtError(m.lastError))}</div>` : "";
   const vioHtml = Array.isArray(m.scopeViolations) && m.scopeViolations.length > 0
@@ -2895,14 +3640,6 @@ function renderHiveSvg(posts, curIdx) {
   return { vb, inner: `${defs}${groupHexes}${coordHex}${edgeSvg}`, activePost };
 }
 
-function estimatePillTextWidth(str) {
-  let w = 0;
-  for (const ch of String(str || "")) {
-    w += ch.charCodeAt(0) > 127 ? 11.2 : 6.7;
-  }
-  return Math.max(42, w);
-}
-
 function parseVbString(vbStr) {
   const parts = String(vbStr || "").trim().split(/\s+/).map(Number);
   if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n)) || parts[2] <= 0 || parts[3] <= 0) {
@@ -3444,21 +4181,496 @@ function renderGraph() {
 function renderDrawer() {
   const drawer = $("utility-drawer");
   const scrim = $("drawer-scrim");
-  if (!drawer || !scrim) return;
+  if (!drawer) return;
   drawer.classList.toggle("open", state.drawerOpen);
-  scrim.classList.toggle("open", state.drawerOpen);
+  scrim?.classList.toggle("open", state.drawerOpen);
 
+  if (state.drawerTab === "harnesses" || state.drawerTab === "permissions") state.drawerTab = "subagents";
   document.querySelectorAll(".subtab-btn[data-dtab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.dtab === state.drawerTab);
   });
+  $("drawer-pane-subagents")?.classList.toggle("hidden", state.drawerTab !== "subagents");
   $("drawer-pane-swarm")?.classList.toggle("hidden", state.drawerTab !== "swarm");
   $("drawer-pane-artifacts")?.classList.toggle("hidden", state.drawerTab !== "artifacts");
   $("drawer-pane-rules")?.classList.toggle("hidden", state.drawerTab !== "rules");
 
   if (!state.drawerOpen) return;
+  if (state.drawerTab === "subagents") renderDrawerSubagentsPane();
   if (state.drawerTab === "swarm") renderDrawerSwarmPane();
   if (state.drawerTab === "artifacts") renderDrawerArtifactsPane();
   if (state.drawerTab === "rules") updateRulesUi();
+}
+
+function makeWorkerDraftFromMember(m) {
+  return {
+    name: m.name,
+    engine: normalizeEngine(m.engine),
+    model: m.model || "",
+    effort: m.effort || "medium",
+    sandbox: m.sandbox || "read-only",
+    network: Boolean(m.network),
+    ownedPathsText: Array.isArray(m.ownedPaths) ? m.ownedPaths.join(", ") : "",
+    collab: m.collab !== false,
+    canSpawn: Boolean(m.canSpawn),
+    channels: Array.isArray(m.channels) ? [...m.channels] : ["main"],
+  };
+}
+
+function parseCsvList(text) {
+  return String(text || "").split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+function mergeFetchedModels(fetchedMap, fallbackId = null, fallbackCatalog = null) {
+  const next = { ...state.fetchedModels };
+  if (fetchedMap && typeof fetchedMap === "object") {
+    for (const [k, list] of Object.entries(fetchedMap)) {
+      if (!Array.isArray(list)) continue;
+      if (list.length > 0 || !Array.isArray(next[k]) || next[k].length === 0) {
+        next[k] = list;
+      }
+    }
+  } else if (fallbackId && Array.isArray(fallbackCatalog)) {
+    if (fallbackCatalog.length > 0 || !Array.isArray(next[fallbackId]) || next[fallbackId].length === 0) {
+      next[fallbackId] = fallbackCatalog;
+    }
+  }
+  state.fetchedModels = next;
+}
+
+function ensureFetchedModels(id) {
+  if (!id || state.fetchingModels.has(id)) return;
+  if (Array.isArray(state.fetchedModels?.[id]) && state.fetchedModels[id].length > 0) return;
+  state.fetchingModels.add(id);
+  if (state.drawerOpen && state.drawerTab === "subagents") renderDrawerSubagentsPane(true);
+  void callTool("app_save_harness", { action: "fetch_models", id })
+    .then((res) => {
+      if (state.data) {
+        if (res.engines) { state.data.engines = res.engines; state.data.harnesses = res.engines; }
+        if (res.models) state.data.models = res.models;
+      }
+      mergeFetchedModels(res.fetchedModels, id, res.catalog);
+    })
+    .catch(() => {})
+    .finally(() => {
+      state.fetchingModels.delete(id);
+      if (state.drawerOpen && state.drawerTab === "subagents") renderDrawerSubagentsPane(true);
+      if (state.spawnModalOpen) renderSpawnModal(true);
+      if (state.inspectorOpen) renderWorkerInspectorHeader();
+    });
+}
+
+async function refreshHarnesses({ fresh = true, silent = false } = {}) {
+  try {
+    const res = await callTool("app_get_harnesses", { fresh });
+    if (res && state.data) {
+      state.data.engines = res.engines || state.data.engines;
+      state.data.harnesses = res.harnesses || state.data.engines;
+      state.data.models = res.models || state.data.models;
+      if (res.fetchedModels && typeof res.fetchedModels === "object") {
+        mergeFetchedModels(res.fetchedModels);
+      }
+      if (!silent) showToast("已刷新");
+      render();
+      const agy = state.data?.engines?.agy;
+      if (agy?.registered && agy?.enabled !== false && !(state.fetchedModels?.agy?.length > 0)) {
+        ensureFetchedModels("agy");
+      }
+    }
+  } catch (err) {
+    if (!silent) showToast(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+const ICON_PENCIL = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+const ICON_TRASH = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>`;
+
+function renderDrawerSubagentsPane(force = false) {
+  const pane = $("drawer-pane-subagents");
+  if (!pane) return;
+  if (!force && document.activeElement && pane.contains(document.activeElement) && ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+
+  const visibleEngines = getVisibleEngines();
+  const hasSwarm = Boolean(state.swarm);
+  const swDefId = hasSwarm && state.swarm?.meta?.defaultEngine ? normalizeEngine(state.swarm.meta.defaultEngine) : null;
+  const detecting = Boolean(state.subagentDetecting);
+
+  const headHtml = `
+    <div class="cc-head">
+      <span class="cc-head-title">Subagent</span>
+      <div class="cc-head-actions">
+        <button type="button" class="btn sm${visibleEngines.length === 0 ? " primary" : ""}" data-auto-detect-subagents${detecting ? " disabled" : ""}>${detecting ? "扫描中…" : "自动获取"}</button>
+        <button type="button" class="btn sm ${state.customHarnessOpen ? "primary" : "quiet"}" data-toggle-custom-harness>+ 添加</button>
+      </div>
+    </div>`;
+
+  const cd = state.customDraft || { id: "", label: "", bin: "", promptMode: "stdin", outputMode: "text", args: "", modelFlag: "", models: "" };
+  const addFormHtml = state.customHarnessOpen ? `
+    <div class="cc-card" data-custom-harness-box>
+      <div class="cc-edit-body" style="border-top:0;">
+        <div class="cfg-grid">
+          <div class="cfg-field"><label>ID</label><input id="ch-id" type="text" class="mono" data-cd="id" value="${esc(cd.id)}" placeholder="my-agent" /></div>
+          <div class="cfg-field"><label>名称</label><input id="ch-label" type="text" data-cd="label" value="${esc(cd.label)}" placeholder="My Agent" /></div>
+          <div class="cfg-field full"><label>命令路径</label><input id="ch-bin" type="text" class="mono" data-cd="bin" value="${esc(cd.bin)}" placeholder="/usr/local/bin/my-agent" /></div>
+          <div class="cfg-field">
+            <label>输入方式</label>
+            ${swSelectHtml({ key: "ch-prompt-mode", value: cd.promptMode, options: [{ value: "stdin", label: "stdin" }, { value: "arg", label: "arg" }], full: true })}
+          </div>
+          <div class="cfg-field">
+            <label>输出格式</label>
+            ${swSelectHtml({ key: "ch-output-mode", value: cd.outputMode, options: [{ value: "text", label: "text" }, { value: "jsonl", label: "jsonl" }], full: true })}
+          </div>
+          <div class="cfg-field full"><label>参数模板</label><input id="ch-args" type="text" class="mono" data-cd="args" value="${esc(cd.args)}" placeholder="--model {{model}} --cwd {{cwd}}" /></div>
+          <div class="cfg-field"><label>模型参数</label><input id="ch-model-flag" type="text" class="mono" data-cd="modelFlag" value="${esc(cd.modelFlag)}" placeholder="--model" /></div>
+          <div class="cfg-field"><label>模型</label><input id="ch-models" type="text" class="mono" data-cd="models" value="${esc(cd.models)}" placeholder="model-a, model-b" /></div>
+        </div>
+        <div class="row-inline" style="justify-content:flex-end;">
+          <button type="button" class="btn sm quiet" data-toggle-custom-harness>取消</button>
+          <button type="button" class="btn sm primary" data-submit-custom-harness>添加</button>
+        </div>
+      </div>
+    </div>` : "";
+
+  const polBase = (hasSwarm ? state.swarm.effectivePolicy : null) || state.data?.globalPolicy || {};
+  const cardsHtml = visibleEngines.length === 0 ? (state.customHarnessOpen ? "" : `
+    <div class="cc-empty" data-subagent-empty>
+      <div class="cc-empty-sub">暂无 Subagent</div>
+    </div>`) : `
+    <div class="cc-list">
+      ${visibleEngines.map((e) => {
+        const expanded = state.expandedSubagents.has(e.id);
+        const modelOptions = buildHarnessModelOptions(e.id);
+        const draft = state.harnessDrafts?.[e.id] || {};
+        const enabled = e.enabled !== false;
+        const isDefault = Boolean(hasSwarm && swDefId === e.id);
+        const canRoNet = e.id !== "dsh" && e.capabilities?.readOnlyNetwork !== false;
+        const allowCanSpawn = e.id !== "dsh";
+        const curCanSpawn = allowCanSpawn && (draft.canSpawn !== undefined ? Boolean(draft.canSpawn) : Boolean(e.capabilities?.canSpawn));
+        const curModel = draft.defaultModel !== undefined ? draft.defaultModel : (e.defaultModel || "");
+        const efforts = getEffortsForModel(e.id, curModel);
+        const isFetching = Boolean(state.fetchingModels?.has(e.id));
+        const showEffortLoading = efforts.length === 0 && isFetching && e.id === "agy";
+        const fallbackEff = pickDefaultEffort(e.id, curModel, efforts);
+        const rawCurEffort = state.harnessEffortDrafts?.[e.id] || e.defaultEffort || fallbackEff;
+        const curEffort = efforts.includes(rawCurEffort) ? rawCurEffort : fallbackEff;
+        const baseSandbox = e.defaultSandbox || polBase.defaultSandbox || "read-only";
+        const curSandbox = draft.defaultSandbox !== undefined ? draft.defaultSandbox : baseSandbox;
+        const baseNet = e.defaultNetwork !== null && e.defaultNetwork !== undefined ? Boolean(e.defaultNetwork) : (baseSandbox === "danger-full-access" ? true : Boolean(polBase.defaultNetwork));
+        const curNetwork = (curSandbox !== "danger-full-access" && !canRoNet) ? false : (draft.defaultNetwork !== undefined ? Boolean(draft.defaultNetwork) : baseNet);
+        const baseCollab = e.defaultCollab !== null && e.defaultCollab !== undefined ? Boolean(e.defaultCollab) : (polBase.defaultCollab !== false);
+        const curCollab = draft.defaultCollab !== undefined ? Boolean(draft.defaultCollab) : baseCollab;
+        const curBin = draft.bin !== undefined ? draft.bin : (e.binOverride || "");
+        const summaryModel = e.defaultModel || "自动";
+        const savedEfforts = getEffortsForModel(e.id, e.defaultModel || "");
+        const summaryEffort = savedEfforts.length && savedEfforts.includes(e.defaultEffort) ? e.defaultEffort : "";
+        const effNet = (baseSandbox !== "danger-full-access" && !canRoNet) ? false : baseNet;
+        const subParts = [summaryModel, ...(summaryEffort ? [summaryEffort] : []), sandboxLabel(baseSandbox), ...(effNet ? ["联网"] : [])];
+        const cls = engineClass(e.id);
+
+        return `
+          <div class="cc-card${isDefault ? " is-default" : ""}${enabled ? "" : " is-disabled"}" data-harness-card="${esc(e.id)}">
+            <div class="cc-card-head">
+              <span class="cc-monogram ${esc(cls)}" aria-hidden="true">${esc(engineMonogram(e))}</span>
+              <div class="cc-info">
+                <div class="cc-title-row">
+                  <span class="cc-name">${esc(e.label)}</span>
+                  ${isDefault ? `<span class="cc-badge active">当前默认</span>` : ""}
+                </div>
+                <span class="cc-sub">${esc(subParts.join(" · "))}</span>
+              </div>
+              <div class="cc-actions">
+                ${hasSwarm && enabled && !isDefault ? `<button type="button" class="cc-default-btn" data-set-default-harness="${esc(e.id)}">设为默认</button>` : ""}
+                ${swSwitchHtml({ checked: enabled, dataAttr: `data-toggle-harness-enabled="${esc(e.id)}"`, title: enabled ? "禁用" : "启用", ariaLabel: `${enabled ? "禁用" : "启用"} ${e.label}` })}
+                <button type="button" class="cc-icon-btn${expanded ? " active" : ""}" data-toggle-harness="${esc(e.id)}" title="配置" aria-label="配置 ${esc(e.label)}" aria-expanded="${expanded}">${ICON_PENCIL}</button>
+                <button type="button" class="cc-icon-btn danger" data-remove-harness="${esc(e.id)}" title="移除" aria-label="移除 ${esc(e.label)}">${ICON_TRASH}</button>
+              </div>
+            </div>
+            ${expanded ? `
+              <div class="cc-edit-body">
+                <div class="cfg-grid">
+                  <div class="cfg-field full">
+                    <label>模型</label>
+                    ${swComboHtml({
+                      key: `hf-model:${e.id}`,
+                      inputAttr: `data-hf="defaultModel" data-hf-id="${esc(e.id)}"`,
+                      value: curModel,
+                      placeholder: "自动",
+                      options: modelOptions,
+                      emptyText: "暂无可用模型，可直接输入",
+                    })}
+                  </div>
+                  <div class="cfg-field${(efforts.length || showEffortLoading) ? "" : " full"}">
+                    <label>默认权限</label>
+                    ${swSelectHtml({ key: `hf-sandbox:${e.id}`, value: curSandbox, options: SANDBOX_OPTS, full: true })}
+                  </div>
+                  ${efforts.length ? `
+                    <div class="cfg-field">
+                      <label>推理强度</label>
+                      ${swSelectHtml({ key: `hf-effort:${e.id}`, value: curEffort, options: efforts.map((ef) => ({ value: ef, label: ef })), full: true })}
+                    </div>` : (showEffortLoading ? `
+                    <div class="cfg-field">
+                      <label>推理强度</label>
+                      ${swSelectHtml({ key: `hf-effort:${e.id}`, value: "", options: [], placeholder: "加载中...", full: true, disabled: true })}
+                    </div>` : "")}
+                  ${!e.builtin ? `
+                    <div class="cfg-field full">
+                      <label>命令路径</label>
+                      <input type="text" class="mono" data-hf="bin" data-hf-id="${esc(e.id)}" value="${esc(curBin)}" placeholder="${esc(e.bin || e.id)}" />
+                    </div>` : ""}
+                </div>
+                <div class="cfg-checks">
+                  ${swSwitchHtml({
+                    checked: curNetwork,
+                    label: "联网",
+                    disabled: curSandbox !== "danger-full-access" && !canRoNet,
+                    dataAttr: `data-hf-toggle="defaultNetwork" data-hf-id="${esc(e.id)}"`,
+                    title: curSandbox !== "danger-full-access" && !canRoNet ? "DSH 仅在完全权限下支持联网" : "",
+                  })}
+                  ${swSwitchHtml({ checked: curCollab, label: "看板协作", dataAttr: `data-hf-toggle="defaultCollab" data-hf-id="${esc(e.id)}"` })}
+                  ${allowCanSpawn ? swSwitchHtml({ checked: curCanSpawn, label: "派发子任务", dataAttr: `data-hf-toggle="canSpawn" data-hf-id="${esc(e.id)}"` }) : ""}
+                </div>
+                ${!canRoNet && curSandbox !== "danger-full-access" ? `<div style="font-size:11px;color:var(--fg-2);">DSH 仅在完全权限下支持联网</div>` : ""}
+                <div class="row-inline" style="justify-content:flex-end;">
+                  <button type="button" class="btn sm primary" data-save-harness="${esc(e.id)}">保存</button>
+                </div>
+              </div>` : ""}
+          </div>`;
+      }).join("")}
+    </div>`;
+
+  const pathLocks = Array.isArray(state.swarm?.pathLocks) ? state.swarm.pathLocks : [];
+  const locksHtml = pathLocks.length ? `
+    <div class="set-section">
+      <div class="d-label"><span>活动路径锁</span></div>
+      <div class="set-group">
+        ${pathLocks.map((l) => `
+          <div class="set-row-inline">
+            <span class="mono" style="font-size:12px;">@${esc(l.name)}</span>
+            <span class="mono" style="font-size:11px;color:var(--fg-2);">${esc((l.ownedPaths || ["*"]).join(", "))}</span>
+          </div>`).join("")}
+      </div>
+    </div>` : "";
+
+  setHtml(pane, `
+    <div class="set-section">
+      ${headHtml}
+      ${addFormHtml}
+      ${cardsHtml}
+    </div>
+    ${locksHtml}
+  `);
+}
+
+function openSpawnModal() {
+  if (!state.swarm) return showToast("请先创建或打开一个蜂群", true);
+  const engines = getVisibleEngines().filter((e) => e.enabled !== false);
+  const pol = state.swarm.effectivePolicy || state.data?.globalPolicy || {};
+  const preferred = normalizeEngine(state.swarm.meta?.defaultEngine || engines[0]?.id || "codex");
+  const defEngine = engines.some((e) => e.id === preferred) ? preferred : (engines[0]?.id || preferred);
+  const em = state.data?.engines?.[defEngine] || {};
+  const engModels = getModelsForEngine(defEngine);
+  const defModel = state.swarm.meta?.defaultModel || em.defaultModel || engModels[0]?.id || "";
+  const defEffs = getEffortsForModel(defEngine, defModel);
+  const defSandbox = em.defaultSandbox || pol.defaultSandbox || "read-only";
+  const defNet = em.defaultNetwork !== null && em.defaultNetwork !== undefined ? Boolean(em.defaultNetwork) : (defSandbox === "danger-full-access" ? true : Boolean(pol.defaultNetwork));
+  const defCollab = em.defaultCollab !== null && em.defaultCollab !== undefined ? Boolean(em.defaultCollab) : (pol.defaultCollab !== false);
+  state.spawnDraft = {
+    name: "",
+    thread: "",
+    taskSummary: "",
+    brief: "",
+    engine: defEngine,
+    model: defModel,
+    effort: defEffs.includes(state.swarm.meta?.defaultEffort) ? state.swarm.meta.defaultEffort : (defEffs.includes(em.defaultEffort) ? em.defaultEffort : (pickDefaultEffort(defEngine, defModel, defEffs) || "medium")),
+    sandbox: defSandbox,
+    network: (defEngine === "dsh" && defSandbox !== "danger-full-access") ? false : defNet,
+    ownedPathsText: "",
+    collab: defCollab,
+    canSpawn: Boolean(pol.defaultCanSpawn && em.capabilities?.canSpawn && defEngine !== "dsh"),
+    pure: Boolean(state.swarm.meta?.defaultPure),
+    workspace: pol.defaultWorkspace || "shared",
+  };
+  state.spawnModalOpen = true;
+  renderSpawnModal(true);
+}
+
+function closeSpawnModal() {
+  state.spawnModalOpen = false;
+  closeSwMenu();
+  $("spawn-modal")?.classList.add("hidden");
+}
+
+function renderSpawnModal(force = false) {
+  const wrap = $("spawn-modal");
+  const body = $("spawn-modal-body");
+  if (!wrap || !body) return;
+  if (!state.spawnModalOpen) { wrap.classList.add("hidden"); return; }
+  wrap.classList.remove("hidden");
+  if (!force && document.activeElement && body.contains(document.activeElement) && ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+
+  const d = state.spawnDraft;
+  if (!d) return;
+  const engines = getVisibleEngines({ includeId: d.engine }).filter((e) => e.enabled !== false);
+  const engMeta = state.data?.engines?.[d.engine] || {};
+  const models = getModelsForEngine(d.engine);
+  const canSpawnCap = Boolean(engMeta.capabilities?.canSpawn);
+
+  const spEfforts = getEffortsForModel(d.engine, d.model);
+  setHtml(body, `
+    <div class="cfg-grid">
+      <div class="cfg-field">
+        <label>名称</label>
+        <input id="sp-name" type="text" class="mono" data-sp="name" value="${esc(d.name)}" placeholder="api-worker" />
+      </div>
+      <div class="cfg-field">
+        <label>工作流</label>
+        <input id="sp-thread" type="text" data-sp="thread" value="${esc(d.thread)}" placeholder="留空归入其他" />
+      </div>
+      <div class="cfg-field full">
+        <label>简述</label>
+        <input id="sp-summary" type="text" data-sp="taskSummary" value="${esc(d.taskSummary)}" placeholder="显示在概览中的短标题" />
+      </div>
+      <div class="cfg-field${spEfforts.length ? "" : " full"}">
+        <label>Subagent</label>
+        ${swSelectHtml({ key: "sp-engine", value: d.engine, options: engines.map((e) => ({ value: e.id, label: e.label })), full: true })}
+      </div>
+      ${spEfforts.length ? `
+        <div class="cfg-field">
+          <label>推理强度</label>
+          ${swSelectHtml({ key: "sp-effort", value: spEfforts.includes(d.effort) ? d.effort : spEfforts[0], options: spEfforts.map((ef) => ({ value: ef, label: ef })), full: true })}
+        </div>` : ""}
+      <div class="cfg-field full">
+        <label>模型</label>
+        ${swComboHtml({ key: "sp-model", inputId: "sp-model", inputAttr: "data-sp=\"model\"", value: d.model, placeholder: "默认模型", options: models.map((m) => ({ value: m.id, label: m.id })) })}
+      </div>
+      <div class="cfg-field">
+        <label>权限模式</label>
+        ${swSelectHtml({ key: "sp-sandbox", value: d.sandbox, options: SANDBOX_OPTS, full: true })}
+      </div>
+      <div class="cfg-field">
+        <label>工作区</label>
+        ${swSelectHtml({ key: "sp-workspace", value: d.workspace, options: [{ value: "shared", label: "共享目录" }, { value: "worktree", label: "独立 Worktree" }], full: true })}
+      </div>
+      ${d.sandbox !== "read-only" ? `
+        <div class="cfg-field full">
+          <label>可写路径</label>
+          <input type="text" class="mono" data-sp="ownedPathsText" value="${esc(d.ownedPathsText)}" placeholder="src/api, tests/api（留空 = 全部）" />
+        </div>` : ""}
+    </div>
+    <div class="cfg-checks">
+      ${swSwitchHtml({ checked: d.network, label: "联网", disabled: d.engine === "dsh" && d.sandbox !== "danger-full-access", dataAttr: "data-sp-toggle=\"network\"" })}
+      ${swSwitchHtml({ checked: d.collab && !d.pure, label: "看板协作", disabled: d.pure, dataAttr: "data-sp-toggle=\"collab\"" })}
+      ${swSwitchHtml({ checked: d.canSpawn && canSpawnCap, label: "派发子任务", disabled: !canSpawnCap, dataAttr: "data-sp-toggle=\"canSpawn\"" })}
+      ${swSwitchHtml({ checked: d.pure, label: "纯执行", dataAttr: "data-sp-toggle=\"pure\"" })}
+    </div>
+    <div class="cfg-field">
+      <label>任务说明</label>
+      <textarea data-sp="brief" rows="4" placeholder="目标、负责范围和验收标准">${esc(d.brief)}</textarea>
+    </div>
+    ${d.network && d.sandbox !== "read-only" && d.collab && !d.pure ? `<div class="ins-banner warning">已同时开启联网、写入和看板协作。</div>` : ""}
+    ${d.engine === "dsh" && d.network && d.sandbox !== "danger-full-access" ? `<div class="ins-banner warning">DSH 仅在完全权限下支持联网。</div>` : ""}
+  `);
+}
+
+async function submitSpawnModal() {
+  const swarmId = currentSwarmId();
+  const d = state.spawnDraft;
+  if (!swarmId || !d) return;
+  if (!d.name.trim()) return showToast("请输入名称", true);
+  if (!d.brief.trim()) return showToast("请输入任务说明", true);
+  const btn = $("btn-spawn-submit");
+  if (btn) btn.disabled = true;
+  try {
+    const ownedPaths = parseCsvList(d.ownedPathsText);
+    const args = {
+      swarmId,
+      name: d.name.trim().toLowerCase(),
+      brief: d.brief.trim(),
+      engine: d.engine,
+      ...(d.model.trim() ? { model: d.model.trim() } : {}),
+      effort: d.effort,
+      sandbox: d.sandbox,
+      network: Boolean(d.network),
+      ...(d.sandbox === "workspace-write" && ownedPaths.length ? { ownedPaths } : (d.sandbox === "danger-full-access" ? { ownedPaths } : {})),
+      collab: d.pure ? false : Boolean(d.collab),
+      canSpawn: Boolean(d.canSpawn),
+      pure: Boolean(d.pure),
+      workspace: d.workspace,
+      ...(d.thread.trim() ? { thread: d.thread.trim() } : {}),
+      ...(d.taskSummary.trim() ? { taskSummary: d.taskSummary.trim() } : {}),
+    };
+    const res = await callTool("app_spawn_worker", args);
+    closeSpawnModal();
+    showToast(`已派发 @${args.name}`);
+    await refreshState({ silent: true });
+    if (res?.members?.[0]?.name) openWorker(res.members[0].name);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openNewSwarmModal() {
+  const engines = getVisibleEngines().filter((e) => e.enabled !== false);
+  const defEngine = engines[0]?.id || "codex";
+  state.newSwarmDraft = { title: "", cwd: state.swarm?.meta?.cwd || "", defaultEngine: defEngine, defaultModel: "" };
+  state.newSwarmModalOpen = true;
+  renderNewSwarmModal();
+}
+
+function closeNewSwarmModal() {
+  state.newSwarmModalOpen = false;
+  closeSwMenu();
+  $("new-swarm-modal")?.classList.add("hidden");
+}
+
+function renderNewSwarmModal() {
+  const wrap = $("new-swarm-modal");
+  const body = $("new-swarm-modal-body");
+  if (!wrap || !body) return;
+  if (!state.newSwarmModalOpen) { wrap.classList.add("hidden"); return; }
+  wrap.classList.remove("hidden");
+  const d = state.newSwarmDraft || { title: "", cwd: "", defaultEngine: "codex", defaultModel: "" };
+  const engines = getVisibleEngines({ includeId: d.defaultEngine });
+  const models = getModelsForEngine(d.defaultEngine);
+  setHtml(body, `
+    <div class="cfg-field"><label>标题</label><input id="ns-title" type="text" value="${esc(d.title)}" placeholder="Refactor auth flow" /></div>
+    <div class="cfg-field"><label>工作目录</label><input id="ns-cwd" type="text" class="mono" value="${esc(d.cwd)}" placeholder="/abs/path/to/repo" /></div>
+    <div class="cfg-grid">
+      <div class="cfg-field">
+        <label>默认 Subagent</label>
+        ${swSelectHtml({ key: "ns-engine", value: d.defaultEngine, options: engines.map((e) => ({ value: e.id, label: e.label })), full: true })}
+      </div>
+      <div class="cfg-field">
+        <label>默认模型</label>
+        ${swComboHtml({ key: "ns-model", inputId: "ns-model", value: d.defaultModel, placeholder: "默认", options: models.map((m) => ({ value: m.id, label: m.id })) })}
+      </div>
+    </div>
+  `);
+}
+
+async function submitNewSwarm() {
+  const title = $("ns-title")?.value?.trim() || "";
+  const cwd = $("ns-cwd")?.value?.trim() || undefined;
+  const defaultEngine = state.newSwarmDraft?.defaultEngine || "codex";
+  const defaultModel = $("ns-model")?.value?.trim() || undefined;
+  if (!title) return showToast("请输入标题", true);
+  try {
+    const meta = await callTool("app_init_swarm", { title, cwd, defaultEngine, defaultModel });
+    closeNewSwarmModal();
+    state.explicitSwarmId = meta.swarmId;
+    if (state.transport === "http") {
+      try {
+        const u = new URL(location.href);
+        u.searchParams.set("swarmId", meta.swarmId);
+        history.replaceState(null, "", u.toString());
+      } catch {}
+    }
+    showToast(`已创建 ${meta.title}`);
+    await refreshState({ silent: false });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), true);
+  }
 }
 
 function renderDrawerSwarmPane(force = false) {
@@ -3518,13 +4730,17 @@ function renderDrawerSwarmPane(force = false) {
       </div>
       <div class="row-inline" style="justify-content:space-between;">
         <span style="font-size:12px;color:var(--fg-1);">配额档位</span>
-        <select id="select-tier" class="select-sm">
-          ${tiers.map((t) => {
+        ${swSelectHtml({
+          key: "tier",
+          id: "select-tier",
+          value: curTierId,
+          sm: true,
+          options: tiers.map((t) => {
             const id = typeof t === "string" ? t : (t.id || t.name);
             const label = typeof t === "string" ? t : (t.label || t.name || id);
-            return `<option value="${esc(id)}" ${id === curTierId ? "selected" : ""}>${esc(label)}</option>`;
-          }).join("")}
-        </select>
+            return { value: id, label };
+          }),
+        })}
       </div>
     </div>
     <div class="d-section"><div class="d-label"><span>全局活跃槽位 (${fleet.length})</span></div>${fleetHtml}</div>
@@ -3557,6 +4773,7 @@ function renderDrawerArtifactsPane() {
 }
 
 function updateRulesUi() {
+  renderRulePresetChips();
   const ed = $("rules-editor");
   const bytesEl = $("rules-bytes");
   const statusEl = $("rules-status");
@@ -3619,6 +4836,8 @@ function renderDynamic() {
   }
   if (state.view === "graph") renderGraph();
   if (state.drawerOpen) renderDrawer();
+  if (state.spawnModalOpen) renderSpawnModal();
+  if (state.newSwarmModalOpen) renderNewSwarmModal();
 }
 
 const render = () => renderDynamic();
@@ -3744,11 +4963,357 @@ document.addEventListener("click", (e) => {
     return renderGraph();
   }
 
+  const swDelBtn = target.closest("[data-sw-del]");
+  if (swDelBtn && activeSwMenu) {
+    e.stopPropagation();
+    const idx = Number(swDelBtn.dataset.swDel);
+    const key = activeSwMenu.key;
+    const entry = swMenus.get(key);
+    const picked = entry?.options?.[idx];
+    const slug = String(picked?.value || "").trim();
+    const id = key.startsWith("hf-model:") ? key.slice("hf-model:".length) : null;
+    if (!id || !slug) return;
+    void callTool("app_save_harness", { action: "override", id, patch: { removeModel: slug } })
+      .then((res) => {
+        if (state.data) {
+          state.data.engines = res.engines;
+          state.data.harnesses = res.engines;
+          state.data.models = res.models;
+        }
+        if (Array.isArray(state.fetchedModels?.[id])) {
+          state.fetchedModels = {
+            ...state.fetchedModels,
+            [id]: state.fetchedModels[id].filter((m) => String(m?.slug || m?.id || m).trim() !== slug),
+          };
+        }
+        if (state.harnessDrafts?.[id]?.defaultModel === slug) {
+          delete state.harnessDrafts[id].defaultModel;
+          const inp = document.querySelector(`[data-harness-card="${id}"] [data-hf="defaultModel"]`);
+          if (inp) inp.value = "";
+        }
+        const menu = $("sw-menu");
+        if (activeSwMenu?.key === key && menu) {
+          const curEntry = swMenus.get(key) || entry;
+          curEntry.options = buildHarnessModelOptions(id);
+          if (String(curEntry.value ?? "") === slug) curEntry.value = "";
+          swMenus.set(key, curEntry);
+          renderSwMenuOptions(menu, curEntry, { loading: false });
+          const nextAnchor = liveSwAnchor(key, activeSwMenu.anchorEl);
+          const nextRect = positionSwMenu(menu, nextAnchor, key);
+          if (activeSwMenu?.key === key && nextAnchor && nextRect) {
+            activeSwMenu.anchorEl = nextAnchor;
+            activeSwMenu.openTop = nextRect.top;
+            activeSwMenu.openLeft = nextRect.left;
+          }
+        }
+        showToast(`已移除 ${slug}`);
+        if (state.inspectorOpen) renderWorkerInspectorHeader();
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    return;
+  }
+
+  const swOptBtn = target.closest("[data-sw-opt]");
+  if (swOptBtn && activeSwMenu) {
+    const idx = Number(swOptBtn.dataset.swOpt);
+    const entry = swMenus.get(activeSwMenu.key);
+    const picked = entry?.options?.[idx];
+    const key = activeSwMenu.key;
+    closeSwMenu();
+    if (picked !== undefined) handleSwMenuSelect(key, picked.value);
+    return;
+  }
+
+  const swSelBtn = target.closest("[data-sw-select]");
+  if (swSelBtn) {
+    e.stopPropagation();
+    const key = swSelBtn.dataset.swSelect;
+    const anchorKey = swSelBtn.dataset.swAnchorBtn;
+    const anchorEl = anchorKey ? (document.querySelector(`[data-sw-anchor="${anchorKey}"]`) || swSelBtn) : swSelBtn;
+    openSwMenu(key, swSelBtn, anchorEl);
+    return;
+  }
+
+  if (activeSwMenu && !target.closest("#sw-menu")) {
+    closeSwMenu();
+  }
+
   const dtab = target.closest("[data-dtab]");
   if (dtab) {
+    closeSwMenu();
     state.drawerTab = dtab.dataset.dtab;
     renderDrawer();
     if (state.drawerTab === "rules" && !state.rules.loaded) void loadRules({ silent: false });
+    if (state.drawerTab === "subagents") {
+      void refreshHarnesses({ fresh: true, silent: true });
+    }
+    return;
+  }
+
+  const hfToggle = target.closest("[data-hf-toggle]");
+  if (hfToggle) {
+    const id = hfToggle.dataset.hfId;
+    const field = hfToggle.dataset.hfToggle;
+    const em = state.data?.engines?.[id] || {};
+    const pol = (state.swarm?.effectivePolicy) || state.data?.globalPolicy || {};
+    state.harnessDrafts = state.harnessDrafts || {};
+    const cur = state.harnessDrafts[id] || {};
+    const curSandbox = cur.defaultSandbox !== undefined ? cur.defaultSandbox : (em.defaultSandbox || pol.defaultSandbox || "read-only");
+    const fallbackVal = field === "canSpawn"
+      ? Boolean(em.capabilities?.canSpawn)
+      : field === "defaultNetwork"
+        ? (em.defaultNetwork !== null && em.defaultNetwork !== undefined ? Boolean(em.defaultNetwork) : (curSandbox === "danger-full-access" ? true : Boolean(pol.defaultNetwork)))
+        : (em.defaultCollab !== null && em.defaultCollab !== undefined ? Boolean(em.defaultCollab) : (pol.defaultCollab !== false));
+    const curVal = cur[field] !== undefined ? Boolean(cur[field]) : fallbackVal;
+    state.harnessDrafts[id] = { ...cur, [field]: !curVal };
+    return renderDrawerSubagentsPane(true);
+  }
+
+  const wDraftToggle = target.closest("[data-wdraft-toggle]");
+  if (wDraftToggle) {
+    const m = findMember(state.selectedWorker);
+    if (!m) return;
+    if (!state.workerDraft) state.workerDraft = makeWorkerDraftFromMember(m);
+    const field = wDraftToggle.dataset.wdraftToggle;
+    state.workerDraft[field] = !state.workerDraft[field];
+    return renderWorkerInspectorHeader();
+  }
+
+  const spToggle = target.closest("[data-sp-toggle]");
+  if (spToggle && state.spawnDraft) {
+    const field = spToggle.dataset.spToggle;
+    state.spawnDraft[field] = !state.spawnDraft[field];
+    return renderSpawnModal(true);
+  }
+
+  if (target.closest("[data-toggle-worker-perm]")) {
+    const name = target.closest("[data-toggle-worker-perm]").dataset.toggleWorkerPerm;
+    const m = findMember(name);
+    if (!m) return;
+    state.workerPermOpen = !state.workerPermOpen;
+    if (state.workerPermOpen) state.workerDraft = makeWorkerDraftFromMember(m);
+    else state.workerDraft = null;
+    return renderWorkerInspectorHeader();
+  }
+  if (target.closest("[data-cancel-worker-cfg]")) {
+    state.workerPermOpen = false;
+    state.workerDraft = null;
+    return renderWorkerInspectorHeader();
+  }
+  const wDraftCh = target.closest("[data-wdraft-ch]");
+  if (wDraftCh) {
+    const ch = wDraftCh.dataset.wdraftCh;
+    const m = findMember(state.selectedWorker);
+    if (!m || ch === "main") return;
+    if (!state.workerDraft) state.workerDraft = makeWorkerDraftFromMember(m);
+    const idx = state.workerDraft.channels.indexOf(ch);
+    if (idx === -1) state.workerDraft.channels.push(ch);
+    else state.workerDraft.channels.splice(idx, 1);
+    return renderWorkerInspectorHeader();
+  }
+  const saveWCfg = target.closest("[data-save-worker-cfg]");
+  if (saveWCfg) {
+    const name = saveWCfg.dataset.saveWorkerCfg;
+    const m = findMember(name);
+    const swarmId = currentSwarmId();
+    if (!m || !swarmId) return;
+    const draft = state.workerDraft || makeWorkerDraftFromMember(m);
+    const modelInput = document.querySelector("[data-wdraft=\"model\"]");
+    const ownedInput = document.querySelector("[data-wdraft=\"ownedPathsText\"]");
+    const ownedList = parseCsvList(ownedInput ? ownedInput.value : draft.ownedPathsText);
+    const modelVal = (modelInput ? modelInput.value : draft.model).trim();
+    const payload = {
+      swarmId,
+      name,
+      engine: draft.engine,
+      model: modelVal || null,
+      effort: draft.effort,
+      sandbox: draft.sandbox,
+      network: Boolean(draft.network),
+      ...(draft.sandbox === "workspace-write" || draft.sandbox === "danger-full-access" ? { ownedPaths: ownedList } : { ownedPaths: [] }),
+      collab: m.pure ? false : Boolean(draft.collab),
+      canSpawn: Boolean(draft.canSpawn),
+      channels: draft.channels,
+    };
+    state.busyAction = true;
+    void callTool("app_update_worker", payload).then(async (res) => {
+      state.workerPermOpen = false;
+      state.workerDraft = null;
+      showToast(res?.resetThread ? `已更新 @${name}（已重置会话）` : `已更新 @${name}`);
+      await refreshState({ silent: true });
+      if (state.selectedWorker === name && state.inspectorOpen) void loadWorkerDetail({ silent: true });
+    }).catch((err) => {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }).finally(() => {
+      state.busyAction = false;
+      renderWorkerInspectorHeader();
+    });
+    return;
+  }
+
+  if (target.closest("[data-auto-detect-subagents]")) {
+    if (state.subagentDetecting) return;
+    closeSwMenu();
+    state.subagentDetecting = true;
+    renderDrawerSubagentsPane(true);
+    void callTool("app_save_harness", { action: "auto_detect" })
+      .then((res) => {
+        if (state.data) {
+          state.data.engines = res.engines || state.data.engines;
+          state.data.harnesses = res.engines || state.data.harnesses;
+          state.data.models = res.models || state.data.models;
+        }
+        if (res.fetchedModels && typeof res.fetchedModels === "object") {
+          state.fetchedModels = { ...state.fetchedModels, ...res.fetchedModels };
+        }
+        const detected = Array.isArray(res.detected) ? res.detected.length : 0;
+        const added = Array.isArray(res.added) ? res.added.length : 0;
+        showToast(detected === 0 ? "未发现可用 CLI" : (added > 0 ? `已发现 ${detected} 个 CLI，新增 ${added} 个` : `已发现 ${detected} 个 CLI，无新增`));
+        if (state.inspectorOpen) renderWorkerInspectorHeader();
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true))
+      .finally(() => {
+        state.subagentDetecting = false;
+        renderDrawerSubagentsPane(true);
+      });
+    return;
+  }
+  const setDefBtn = target.closest("[data-set-default-harness]");
+  if (setDefBtn) {
+    const id = setDefBtn.dataset.setDefaultHarness;
+    const swarmId = currentSwarmId();
+    if (!swarmId) return;
+    const em = state.data?.engines?.[id] || {};
+    void callTool("app_update_swarm_config", {
+      swarmId,
+      defaultEngine: id,
+      defaultModel: em.defaultModel || null,
+      defaultEffort: em.defaultEffort || "medium",
+    })
+      .then(async () => {
+        showToast(`已设 ${em.label || id} 为默认`);
+        await refreshState({ silent: true });
+        renderDrawerSubagentsPane(true);
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    return;
+  }
+  const togEnabledBtn = target.closest("[data-toggle-harness-enabled]");
+  if (togEnabledBtn) {
+    const id = togEnabledBtn.dataset.toggleHarnessEnabled;
+    const em = state.data?.engines?.[id] || {};
+    const nextEnabled = em.enabled === false;
+    void callTool("app_save_harness", { action: "override", id, patch: { enabled: nextEnabled } })
+      .then((res) => {
+        if (state.data) { state.data.engines = res.engines; state.data.harnesses = res.engines; state.data.models = res.models; }
+        showToast(`${nextEnabled ? "已启用" : "已禁用"} ${em.label || id}`);
+        renderDrawerSubagentsPane(true);
+        if (state.inspectorOpen) renderWorkerInspectorHeader();
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    return;
+  }
+  const togH = target.closest("[data-toggle-harness]");
+  if (togH) {
+    closeSwMenu();
+    const id = togH.dataset.toggleHarness;
+    if (state.expandedSubagents.has(id)) {
+      state.expandedSubagents.delete(id);
+    } else {
+      state.expandedSubagents.add(id);
+      ensureFetchedModels(id);
+    }
+    return renderDrawerSubagentsPane(true);
+  }
+  if (target.closest("[data-toggle-custom-harness]")) {
+    closeSwMenu();
+    state.customHarnessOpen = !state.customHarnessOpen;
+    return renderDrawerSubagentsPane(true);
+  }
+  const saveHarnessBtn = target.closest("[data-save-harness]");
+  if (saveHarnessBtn) {
+    const id = saveHarnessBtn.dataset.saveHarness;
+    const card = document.querySelector(`[data-harness-card="${id}"]`);
+    if (!card) return;
+    const em = state.data?.engines?.[id] || {};
+    const pol = (state.swarm?.effectivePolicy) || state.data?.globalPolicy || {};
+    const draft = state.harnessDrafts?.[id] || {};
+    const defaultModel = card.querySelector("[data-hf=\"defaultModel\"]")?.value?.trim() || null;
+    const effs = getEffortsForModel(id, defaultModel || "");
+    const fallbackEff = pickDefaultEffort(id, defaultModel || "", effs) || null;
+    const rawEffort = state.harnessEffortDrafts?.[id] || em.defaultEffort || fallbackEff;
+    const defaultEffort = effs.length
+      ? (effs.includes(rawEffort) ? rawEffort : fallbackEff)
+      : (state.fetchingModels?.has(id) ? (em.defaultEffort || null) : null);
+    const defaultSandbox = draft.defaultSandbox !== undefined ? draft.defaultSandbox : (em.defaultSandbox || pol.defaultSandbox || "read-only");
+    const canRoNet = id !== "dsh" && em.capabilities?.readOnlyNetwork !== false;
+    const baseNet = em.defaultNetwork !== null && em.defaultNetwork !== undefined ? Boolean(em.defaultNetwork) : (defaultSandbox === "danger-full-access" ? true : Boolean(pol.defaultNetwork));
+    const defaultNetwork = (defaultSandbox !== "danger-full-access" && !canRoNet) ? false : (draft.defaultNetwork !== undefined ? Boolean(draft.defaultNetwork) : baseNet);
+    const baseCollab = em.defaultCollab !== null && em.defaultCollab !== undefined ? Boolean(em.defaultCollab) : (pol.defaultCollab !== false);
+    const defaultCollab = draft.defaultCollab !== undefined ? Boolean(draft.defaultCollab) : baseCollab;
+    const binEl = card.querySelector("[data-hf=\"bin\"]");
+    const patch = {
+      ...(id !== "dsh" ? { canSpawn: draft.canSpawn !== undefined ? Boolean(draft.canSpawn) : Boolean(em.capabilities?.canSpawn) } : {}),
+      ...(binEl ? { bin: binEl.value?.trim() || null } : {}),
+      defaultModel,
+      ...(defaultModel ? { addModel: defaultModel } : {}),
+      defaultEffort,
+      defaultSandbox,
+      defaultNetwork,
+      defaultCollab,
+    };
+    void callTool("app_save_harness", { action: "override", id, patch })
+      .then((res) => {
+        if (state.harnessDrafts) delete state.harnessDrafts[id];
+        if (state.harnessEffortDrafts) delete state.harnessEffortDrafts[id];
+        if (state.data) { state.data.engines = res.engines; state.data.harnesses = res.engines; state.data.models = res.models; }
+        if (res.fetchedModels && typeof res.fetchedModels === "object") {
+          state.fetchedModels = { ...state.fetchedModels, ...res.fetchedModels };
+        }
+        showToast(`已保存 ${em.label || id}`);
+        renderDrawerSubagentsPane(true);
+        if (state.inspectorOpen) renderWorkerInspectorHeader();
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    return;
+  }
+  const rmHarnessBtn = target.closest("[data-remove-harness]");
+  if (rmHarnessBtn) {
+    const id = rmHarnessBtn.dataset.removeHarness;
+    const label = state.data?.engines?.[id]?.label || id;
+    void callTool("app_save_harness", { action: "remove", id })
+      .then((res) => {
+        state.expandedSubagents.delete(id);
+        if (state.data) { state.data.engines = res.engines; state.data.harnesses = res.engines; state.data.models = res.models; }
+        showToast(`已移除 ${label}`);
+        renderDrawerSubagentsPane(true);
+        if (state.inspectorOpen) renderWorkerInspectorHeader();
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    return;
+  }
+  if (target.closest("[data-submit-custom-harness]")) {
+    const cd = state.customDraft || {};
+    const spec = {
+      id: ($("ch-id")?.value ?? cd.id ?? "").trim(),
+      label: ($("ch-label")?.value ?? cd.label ?? "").trim(),
+      bin: ($("ch-bin")?.value ?? cd.bin ?? "").trim(),
+      promptMode: cd.promptMode || "stdin",
+      outputMode: cd.outputMode || "text",
+      argsTemplate: String($("ch-args")?.value ?? cd.args ?? "").trim().split(/\s+/).filter(Boolean),
+      modelFlag: ($("ch-model-flag")?.value ?? cd.modelFlag ?? "").trim() || null,
+      models: parseCsvList($("ch-models")?.value ?? cd.models ?? ""),
+    };
+    void callTool("app_save_harness", { action: "add_custom", spec })
+      .then((res) => {
+        state.customHarnessOpen = false;
+        state.customDraft = null;
+        state.expandedSubagents.add(res.harness.id);
+        if (state.data) { state.data.engines = res.engines; state.data.harnesses = res.engines; state.data.models = res.models; }
+        showToast(`已添加 ${res.harness.label || res.harness.id}`);
+        renderDrawerSubagentsPane(true);
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
     return;
   }
 
@@ -3770,7 +5335,7 @@ document.addEventListener("click", (e) => {
 
   const tpl = target.closest("[data-rule-tpl]");
   if (tpl) {
-    const snippet = RULE_TEMPLATES[tpl.dataset.ruleTpl];
+    const snippet = buildRuleTemplate(tpl.dataset.ruleTpl);
     const ed = $("rules-editor");
     if (snippet && ed) {
       const cur = ed.value.trim();
@@ -3788,28 +5353,18 @@ document.addEventListener("click", (e) => {
   if (target === $("artifact-modal")) closeArtifactModal();
 });
 
-document.addEventListener("change", (e) => {
-  const target = e.target;
-  if (!(target instanceof HTMLSelectElement)) return;
-  if (target.dataset.workerModel) {
-    const name = target.dataset.workerModel;
-    const m = findMember(name);
-    const models = getModelsForEngine(m?.engine);
-    const picked = models.find((x) => x.id === target.value);
-    const effort = picked?.efforts?.includes(m?.effort) ? m.effort : (picked?.defaultEffort || "medium");
-    void workerAction("model", name, { model: target.value, effort });
-  } else if (target.dataset.workerEffort) {
-    const name = target.dataset.workerEffort;
-    const m = findMember(name);
-    void workerAction("model", name, { model: m?.resolvedModel || m?.model, effort: target.value });
-  } else if (target.id === "select-tier") {
-    void changeTier(target.value);
-  } else if (target.id === "pb-pacing") {
-    state.pbPacing = target.value;
-  } else if (target.id === "pb-speed") {
-    state.pbSpeed = Number(target.value) || 1;
+// Close custom dropdown on scroll/resize
+document.addEventListener("scroll", (e) => {
+  if (!activeSwMenu) return;
+  if (e.target && e.target.closest?.("#sw-menu")) return;
+  const anchor = activeSwMenu.anchorEl;
+  if (!anchor || !anchor.isConnected) return closeSwMenu();
+  const r = anchor.getBoundingClientRect();
+  if (Math.abs(r.top - activeSwMenu.openTop) > 2 || Math.abs(r.left - activeSwMenu.openLeft) > 2) {
+    closeSwMenu();
   }
-});
+}, true);
+window.addEventListener("resize", () => { if (activeSwMenu) closeSwMenu(); });
 
 // Overview timeline scrubber: click or drag anywhere along the track
 let tlScrubbing = false;
@@ -3855,7 +5410,38 @@ for (const evName of ["pointerup", "pointercancel"]) {
 document.addEventListener("input", (e) => {
   const target = e.target;
   if (target.id === "input-cap") { state.capEditing = true; state.capDraft = target.value; }
+  else if (target.id === "ns-title" && state.newSwarmDraft) { state.newSwarmDraft.title = target.value; }
+  else if (target.id === "ns-cwd" && state.newSwarmDraft) { state.newSwarmDraft.cwd = target.value; }
+  else if (target.id === "ns-model" && state.newSwarmDraft) { state.newSwarmDraft.defaultModel = target.value; }
+  else if (target.dataset?.cd) {
+    state.customDraft = { ...(state.customDraft || { promptMode: "stdin", outputMode: "text" }), [target.dataset.cd]: target.value };
+  } else if (target.dataset?.hf && target.dataset?.hfId) {
+    state.harnessDrafts = state.harnessDrafts || {};
+    state.harnessDrafts[target.dataset.hfId] = { ...(state.harnessDrafts[target.dataset.hfId] || {}), [target.dataset.hf]: target.value };
+  } else if (target.dataset?.sp && state.spawnDraft) {
+    state.spawnDraft[target.dataset.sp] = target.value;
+  } else if (target.dataset?.wdraft && state.workerDraft) {
+    state.workerDraft[target.dataset.wdraft] = target.value;
+  }
 });
+
+// Web-only header buttons & modals
+$("btn-web-new-swarm")?.addEventListener("click", openNewSwarmModal);
+$("btn-web-theme")?.addEventListener("click", () => {
+  const cur = document.documentElement.dataset.theme;
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  renderHeader();
+});
+$("btn-open-spawn")?.addEventListener("click", openSpawnModal);
+$("btn-spawn-close")?.addEventListener("click", closeSpawnModal);
+$("btn-spawn-cancel")?.addEventListener("click", closeSpawnModal);
+$("btn-spawn-submit")?.addEventListener("click", () => void submitSpawnModal());
+$("spawn-modal")?.addEventListener("click", (e) => { if (e.target === $("spawn-modal")) closeSpawnModal(); });
+$("btn-ns-close")?.addEventListener("click", closeNewSwarmModal);
+$("btn-ns-cancel")?.addEventListener("click", closeNewSwarmModal);
+$("btn-ns-submit")?.addEventListener("click", () => void submitNewSwarm());
+$("new-swarm-modal")?.addEventListener("click", (e) => { if (e.target === $("new-swarm-modal")) closeNewSwarmModal(); });
 
 // Header buttons
 $("btn-live")?.addEventListener("click", () => {
@@ -3865,7 +5451,6 @@ $("btn-live")?.addEventListener("click", () => {
   else clearTimeout(timers.poll);
 });
 $("btn-drawer")?.addEventListener("click", () => (state.drawerOpen ? closeDrawer() : openDrawer()));
-$("btn-drawer-refresh")?.addEventListener("click", () => void refreshState({ silent: false }));
 $("btn-drawer-close")?.addEventListener("click", closeDrawer);
 $("drawer-scrim")?.addEventListener("click", closeDrawer);
 
@@ -4086,8 +5671,17 @@ $("btn-art-close")?.addEventListener("click", closeArtifactModal);
 $("btn-art-copy")?.addEventListener("click", () => void copyText(state.artifactModal.data?.content || ""));
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing && e.target instanceof Element && e.target.matches('[data-harness-card] [data-hf="defaultModel"]')) {
+    e.preventDefault();
+    const id = e.target.getAttribute("data-hf-id");
+    document.querySelector(`[data-save-harness="${id}"]`)?.click();
+    return;
+  }
   if (e.key === "Escape") {
+    if (activeSwMenu) return closeSwMenu();
     if (state.artifactModal.open) return closeArtifactModal();
+    if (state.spawnModalOpen) return closeSpawnModal();
+    if (state.newSwarmModalOpen) return closeNewSwarmModal();
     if (state.drawerOpen) return closeDrawer();
     if (state.openThreadRoot != null) return closeThread();
     if (state.inspectorOpen) return closeInspector();
@@ -4110,6 +5704,31 @@ async function closeInst(inst) {
 async function boot() {
   if (state.connecting) return;
   state.connecting = true;
+
+  // Detect standalone Web Dashboard mode (served by bin/swarm2.mjs ui or non-Antigravity MCP host)
+  if (window.__SWARM2_WEB__ && typeof window.__SWARM2_WEB__ === "object") {
+    state.transport = "http";
+    state.webBoot = window.__SWARM2_WEB__;
+    state.connected = true;
+    state.canCallServer = true;
+    try {
+      const u = new URL(location.href);
+      const qSwarm = u.searchParams.get("swarmId");
+      if (qSwarm && qSwarm.trim()) state.explicitSwarmId = qSwarm.trim();
+    } catch {}
+    if (!document.documentElement.dataset.theme && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
+      document.documentElement.dataset.theme = "dark";
+    }
+    render();
+    try {
+      await refreshState({ silent: false });
+    } finally {
+      state.connecting = false;
+      schedulePoll();
+    }
+    return;
+  }
+
   render();
   const gen = ++seqs.connect;
   await closeInst(app);
