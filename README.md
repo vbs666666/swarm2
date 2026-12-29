@@ -66,7 +66,7 @@ node bin/swarm2.mjs ui --no-open  # 只打印地址
 
 ## 主要能力
 
-- **Subagent 管理**：只展示本机已安装的内置 CLI 和你添加的自定义 CLI。可以在设置面板 `Subagent` 标签页修改默认 Subagent、默认模型、推理强度、CLI 路径、自定义模型 ID 和 `canSpawn` 开关。
+- **Subagent 管理**：只展示本机已安装的内置 CLI 和你添加的自定义 CLI。可以在设置面板 `Subagent` 标签页配置启用/禁用、模型、推理强度、默认权限、联网/看板协作/派发子任务开关以及自定义 CLI。
 - **权限配置**：和 `Subagent` 合并在同一标签页，支持全局和单个会话两级限制：最高沙盒级别、允许联网、允许再派生子任务、允许新建 Git worktree、允许使用的 Subagent 列表和受保护路径。
 - **四项独立权限**：派发时按需组合 `sandbox`（`read-only` / `workspace-write` / `danger-full-access`）、`network`、`collab`（是否接入留言板与产物）、`canSpawn`（是否允许继续派发子任务）。DSH 开启联网需要 `danger-full-access`。
 - **默认共享工作区**：`ownedPaths` 不重叠的 worker 可以并行写文件，重叠时自动排队。只有显式传 `workspace: "worktree"` 才会创建 Git worktree。

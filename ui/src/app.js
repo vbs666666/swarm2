@@ -474,7 +474,6 @@ function positionSwMenu(menu, anchorEl, key = "") {
 function engineForModelMenuKey(key) {
   if (key.startsWith("hf-model:")) return key.slice("hf-model:".length);
   if (key === "sp-model") return state.spawnDraft?.engine || null;
-  if (key === "ns-model") return state.newSwarmDraft?.defaultEngine || null;
   return null;
 }
 
@@ -778,19 +777,6 @@ function handleSwMenuSelect(key, value) {
     state.spawnDraft.workspace = value;
     renderSpawnModal(true);
     return;
-  }
-  if (key === "ns-engine" && state.newSwarmDraft) {
-    state.newSwarmDraft.title = $("ns-title")?.value || "";
-    state.newSwarmDraft.cwd = $("ns-cwd")?.value || "";
-    state.newSwarmDraft.defaultEngine = value;
-    state.newSwarmDraft.defaultModel = "";
-    renderNewSwarmModal();
-    return;
-  }
-  if (key === "ns-model" && state.newSwarmDraft) {
-    state.newSwarmDraft.defaultModel = value;
-    const inp = $("ns-model");
-    if (inp) inp.value = value;
   }
 }
 
@@ -4291,7 +4277,6 @@ function renderDrawerSubagentsPane(force = false) {
 
   const visibleEngines = getVisibleEngines();
   const hasSwarm = Boolean(state.swarm);
-  const swDefId = hasSwarm && state.swarm?.meta?.defaultEngine ? normalizeEngine(state.swarm.meta.defaultEngine) : null;
   const detecting = Boolean(state.subagentDetecting);
 
   const headHtml = `
@@ -4341,7 +4326,6 @@ function renderDrawerSubagentsPane(force = false) {
         const modelOptions = buildHarnessModelOptions(e.id);
         const draft = state.harnessDrafts?.[e.id] || {};
         const enabled = e.enabled !== false;
-        const isDefault = Boolean(hasSwarm && swDefId === e.id);
         const canRoNet = e.id !== "dsh" && e.capabilities?.readOnlyNetwork !== false;
         const allowCanSpawn = e.id !== "dsh";
         const curCanSpawn = allowCanSpawn && (draft.canSpawn !== undefined ? Boolean(draft.canSpawn) : Boolean(e.capabilities?.canSpawn));
@@ -4367,18 +4351,16 @@ function renderDrawerSubagentsPane(force = false) {
         const cls = engineClass(e.id);
 
         return `
-          <div class="cc-card${isDefault ? " is-default" : ""}${enabled ? "" : " is-disabled"}" data-harness-card="${esc(e.id)}">
+          <div class="cc-card${enabled ? "" : " is-disabled"}" data-harness-card="${esc(e.id)}">
             <div class="cc-card-head">
               <span class="cc-monogram ${esc(cls)}" aria-hidden="true">${esc(engineMonogram(e))}</span>
               <div class="cc-info">
                 <div class="cc-title-row">
                   <span class="cc-name">${esc(e.label)}</span>
-                  ${isDefault ? `<span class="cc-badge active">当前默认</span>` : ""}
                 </div>
                 <span class="cc-sub">${esc(subParts.join(" · "))}</span>
               </div>
               <div class="cc-actions">
-                ${hasSwarm && enabled && !isDefault ? `<button type="button" class="cc-default-btn" data-set-default-harness="${esc(e.id)}">设为默认</button>` : ""}
                 ${swSwitchHtml({ checked: enabled, dataAttr: `data-toggle-harness-enabled="${esc(e.id)}"`, title: enabled ? "禁用" : "启用", ariaLabel: `${enabled ? "禁用" : "启用"} ${e.label}` })}
                 <button type="button" class="cc-icon-btn${expanded ? " active" : ""}" data-toggle-harness="${esc(e.id)}" title="配置" aria-label="配置 ${esc(e.label)}" aria-expanded="${expanded}">${ICON_PENCIL}</button>
                 <button type="button" class="cc-icon-btn danger" data-remove-harness="${esc(e.id)}" title="移除" aria-label="移除 ${esc(e.label)}">${ICON_TRASH}</button>
@@ -4464,11 +4446,10 @@ function openSpawnModal() {
   if (!state.swarm) return showToast("请先创建或打开一个蜂群", true);
   const engines = getVisibleEngines().filter((e) => e.enabled !== false);
   const pol = state.swarm.effectivePolicy || state.data?.globalPolicy || {};
-  const preferred = normalizeEngine(state.swarm.meta?.defaultEngine || engines[0]?.id || "codex");
-  const defEngine = engines.some((e) => e.id === preferred) ? preferred : (engines[0]?.id || preferred);
+  const defEngine = engines[0]?.id || normalizeEngine(state.swarm.meta?.defaultEngine || "codex");
   const em = state.data?.engines?.[defEngine] || {};
   const engModels = getModelsForEngine(defEngine);
-  const defModel = state.swarm.meta?.defaultModel || em.defaultModel || engModels[0]?.id || "";
+  const defModel = em.defaultModel || engModels[0]?.id || "";
   const defEffs = getEffortsForModel(defEngine, defModel);
   const defSandbox = em.defaultSandbox || pol.defaultSandbox || "read-only";
   const defNet = em.defaultNetwork !== null && em.defaultNetwork !== undefined ? Boolean(em.defaultNetwork) : (defSandbox === "danger-full-access" ? true : Boolean(pol.defaultNetwork));
@@ -4480,7 +4461,7 @@ function openSpawnModal() {
     brief: "",
     engine: defEngine,
     model: defModel,
-    effort: defEffs.includes(state.swarm.meta?.defaultEffort) ? state.swarm.meta.defaultEffort : (defEffs.includes(em.defaultEffort) ? em.defaultEffort : (pickDefaultEffort(defEngine, defModel, defEffs) || "medium")),
+    effort: defEffs.includes(em.defaultEffort) ? em.defaultEffort : (pickDefaultEffort(defEngine, defModel, defEffs) || "medium"),
     sandbox: defSandbox,
     network: (defEngine === "dsh" && defSandbox !== "danger-full-access") ? false : defNet,
     ownedPathsText: "",
@@ -4611,9 +4592,7 @@ async function submitSpawnModal() {
 }
 
 function openNewSwarmModal() {
-  const engines = getVisibleEngines().filter((e) => e.enabled !== false);
-  const defEngine = engines[0]?.id || "codex";
-  state.newSwarmDraft = { title: "", cwd: state.swarm?.meta?.cwd || "", defaultEngine: defEngine, defaultModel: "" };
+  state.newSwarmDraft = { title: "", cwd: state.swarm?.meta?.cwd || "" };
   state.newSwarmModalOpen = true;
   renderNewSwarmModal();
 }
@@ -4630,33 +4609,19 @@ function renderNewSwarmModal() {
   if (!wrap || !body) return;
   if (!state.newSwarmModalOpen) { wrap.classList.add("hidden"); return; }
   wrap.classList.remove("hidden");
-  const d = state.newSwarmDraft || { title: "", cwd: "", defaultEngine: "codex", defaultModel: "" };
-  const engines = getVisibleEngines({ includeId: d.defaultEngine });
-  const models = getModelsForEngine(d.defaultEngine);
+  const d = state.newSwarmDraft || { title: "", cwd: "" };
   setHtml(body, `
     <div class="cfg-field"><label>标题</label><input id="ns-title" type="text" value="${esc(d.title)}" placeholder="Refactor auth flow" /></div>
     <div class="cfg-field"><label>工作目录</label><input id="ns-cwd" type="text" class="mono" value="${esc(d.cwd)}" placeholder="/abs/path/to/repo" /></div>
-    <div class="cfg-grid">
-      <div class="cfg-field">
-        <label>默认 Subagent</label>
-        ${swSelectHtml({ key: "ns-engine", value: d.defaultEngine, options: engines.map((e) => ({ value: e.id, label: e.label })), full: true })}
-      </div>
-      <div class="cfg-field">
-        <label>默认模型</label>
-        ${swComboHtml({ key: "ns-model", inputId: "ns-model", value: d.defaultModel, placeholder: "默认", options: models.map((m) => ({ value: m.id, label: m.id })) })}
-      </div>
-    </div>
   `);
 }
 
 async function submitNewSwarm() {
   const title = $("ns-title")?.value?.trim() || "";
   const cwd = $("ns-cwd")?.value?.trim() || undefined;
-  const defaultEngine = state.newSwarmDraft?.defaultEngine || "codex";
-  const defaultModel = $("ns-model")?.value?.trim() || undefined;
   if (!title) return showToast("请输入标题", true);
   try {
-    const meta = await callTool("app_init_swarm", { title, cwd, defaultEngine, defaultModel });
+    const meta = await callTool("app_init_swarm", { title, cwd });
     closeNewSwarmModal();
     state.explicitSwarmId = meta.swarmId;
     if (state.transport === "http") {
@@ -5178,26 +5143,6 @@ document.addEventListener("click", (e) => {
       });
     return;
   }
-  const setDefBtn = target.closest("[data-set-default-harness]");
-  if (setDefBtn) {
-    const id = setDefBtn.dataset.setDefaultHarness;
-    const swarmId = currentSwarmId();
-    if (!swarmId) return;
-    const em = state.data?.engines?.[id] || {};
-    void callTool("app_update_swarm_config", {
-      swarmId,
-      defaultEngine: id,
-      defaultModel: em.defaultModel || null,
-      defaultEffort: em.defaultEffort || "medium",
-    })
-      .then(async () => {
-        showToast(`已设 ${em.label || id} 为默认`);
-        await refreshState({ silent: true });
-        renderDrawerSubagentsPane(true);
-      })
-      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
-    return;
-  }
   const togEnabledBtn = target.closest("[data-toggle-harness-enabled]");
   if (togEnabledBtn) {
     const id = togEnabledBtn.dataset.toggleHarnessEnabled;
@@ -5412,7 +5357,6 @@ document.addEventListener("input", (e) => {
   if (target.id === "input-cap") { state.capEditing = true; state.capDraft = target.value; }
   else if (target.id === "ns-title" && state.newSwarmDraft) { state.newSwarmDraft.title = target.value; }
   else if (target.id === "ns-cwd" && state.newSwarmDraft) { state.newSwarmDraft.cwd = target.value; }
-  else if (target.id === "ns-model" && state.newSwarmDraft) { state.newSwarmDraft.defaultModel = target.value; }
   else if (target.dataset?.cd) {
     state.customDraft = { ...(state.customDraft || { promptMode: "stdin", outputMode: "text" }), [target.dataset.cd]: target.value };
   } else if (target.dataset?.hf && target.dataset?.hfId) {
