@@ -64,9 +64,14 @@ test("2. buildDashboardState schema, buildWorkerDetail, and app-only tools", asy
   for (const key of requiredTop) {
     assert.ok(Object.hasOwn(state, key), `missing top-level dashboard key: ${key}`);
   }
-  assert.equal(state.schemaVersion, 1);
+  assert.equal(state.schemaVersion, 2);
   assert.ok(Array.isArray(state.models.codex));
+  assert.ok(Array.isArray(state.models.claude));
   assert.ok(Array.isArray(state.models.dsh));
+  assert.ok(Array.isArray(state.models.gemini));
+  assert.ok(Array.isArray(state.models.opencode));
+  assert.ok(state.globalPolicy && typeof state.globalPolicy === "object");
+  assert.ok(state.harnesses && typeof state.harnesses === "object");
 
   const cs = state.currentSwarm;
   const requiredCurrent = [

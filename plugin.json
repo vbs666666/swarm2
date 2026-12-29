@@ -1,12 +1,12 @@
 {
   "name": "swarm2",
   "displayName": "Swarm²",
-  "version": "1.0.0",
-  "description": "Lightweight dual-engine (Codex + DeepSeek Harness) multi-agent swarm orchestration with Feishu-style multi-channel & sub-topic board, orthogonal permissions, shared-workspace ownedPaths locking, shared artifacts, all_done wait, and an Antigravity-native Swarm UI.",
+  "version": "2.0.0",
+  "description": "Cross-agent multi-harness (Codex, Claude Code, DSH, Gemini CLI, OpenCode, Custom CLI) swarm orchestration MCP server with standalone Web UI, Antigravity native dashboard, host installers, and full UI management for models, harnesses, and permissions.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Init a Swarm² session with Codex for core architecture and DSH for deterministic tests, using ownedPaths in the shared workspace",
-    "Create specialty channels and sub-topic threads so workers collaborate without waking the coordinator until all_done",
-    "Let a Codex worker with canSpawn=true delegate deterministic read-only scans and unit tests to DSH helpers"
+    "Run swarm2_session(action:'discover') to inspect all available harnesses and configure models or permissions",
+    "Init a Swarm² session mixing Codex, Claude Code, and DSH workers with disjoint ownedPaths in the shared workspace",
+    "Open swarm2_dashboard (or run swarm2 ui) to manage harnesses, models, permission policies, and spawn workers in the UI"
   ]
 }

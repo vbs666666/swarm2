@@ -1,0 +1,19 @@
+{
+  "name": "swarm2",
+  "version": "2.0.0",
+  "description": "Multi-harness (Codex, Claude Code, DSH, Gemini CLI, OpenCode, Custom CLI) swarm orchestration MCP server with cross-agent support and full UI management for models, harnesses, and permissions.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "swarm2": "./bin/swarm2.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "build:ui": "npm --prefix ui run build",
+    "ui": "node bin/swarm2.mjs ui",
+    "doctor": "node bin/swarm2.mjs doctor"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -5,8 +5,11 @@ import path from "node:path";
 import test from "node:test";
 
 import { classifyTurnError, AppServerClient } from "../server/engines/codex-driver.mjs";
+import { buildClaudeArgs } from "../server/engines/claude-driver.mjs";
+import { DSH_WEB_PLUGIN_IDS } from "../server/engines/dsh-driver.mjs";
+import { executeTool } from "../server/mcp-server.mjs";
 import { SwarmRuntime } from "../server/runtime.mjs";
-import { addCustomRule, getCustomRules, removeCustomRule, resetCustomRules, setCustomRules } from "../server/rules.mjs";
+import { addCustomRule, getCustomRules, removeCustomRule, resetCustomRules, resolveCustomRulesPath, setCustomRules } from "../server/rules.mjs";
 import { compactHistoricalLogs, summarizeTelemetry } from "../server/telemetry.mjs";
 
 const MOCK_APP_SERVER = path.resolve(import.meta.dirname, "mock-app-server.mjs");
@@ -329,6 +332,8 @@ test("5. swarm2_rules CRUD & swarm2_telemetry summary/compact", (t) => {
 
   const initial = getCustomRules();
   assert.ok(initial.path.endsWith("AGENTS.local.md"));
+  assert.equal(initial.body, "");
+  assert.equal(initial.exists, false);
   addCustomRule({ rule: "Never auto git push." });
   const afterAdd = getCustomRules();
   assert.ok(afterAdd.content.includes("Never auto git push."));
@@ -337,7 +342,12 @@ test("5. swarm2_rules CRUD & swarm2_telemetry summary/compact", (t) => {
   removeCustomRule({ match: "Rule one" });
   assert.ok(!getCustomRules().content.includes("Rule one"));
   resetCustomRules();
-  assert.ok(!getCustomRules().content.includes("Rule two"));
+  assert.equal(getCustomRules().body, "");
+  assert.equal(getCustomRules().exists, false);
+
+  // Default rules path resolves to personal rules/AGENTS.local.md when SWARM2_RULES_FILE is unset
+  delete process.env.SWARM2_RULES_FILE;
+  assert.ok(resolveCustomRulesPath().endsWith(path.join("rules", "AGENTS.local.md")));
 
   // Telemetry summary + compact check
   const summary = summarizeTelemetry(dataDir);
@@ -435,4 +445,84 @@ test("6. Network permission enforcement: DSH disables web plugins, rejects read-
     return m.turns >= 1 && m.state === "waiting";
   });
   assert.equal(rt.board.resolveSwarm(swarmId).members["dsh-net-esc"], undefined, "network=false parent must not spawn network=true child");
+});
+
+test("7. danger-full-access defaults network=true but allows explicitly disabling network across DSH, Claude, and updateWorkerConfig", async (t) => {
+  const dir = makeTempDir(t);
+  const dataDir = path.join(dir, "data");
+  const workDir = path.join(dir, "repo");
+  const binDir = path.join(dir, "bin");
+  const logFile = path.join(dir, "dsh-full-offline.log");
+  fs.mkdirSync(workDir, { recursive: true });
+  const prevLog = process.env.MOCK_DSH_LOG;
+  process.env.MOCK_DSH_LOG = logFile;
+  t.after(() => {
+    if (prevLog === undefined) delete process.env.MOCK_DSH_LOG;
+    else process.env.MOCK_DSH_LOG = prevLog;
+  });
+
+  // buildClaudeArgs respects network=false even under danger-full-access
+  const claudeOff = buildClaudeArgs({ sandbox: "danger-full-access", network: false });
+  assert.ok(claudeOff.includes("--dangerously-skip-permissions"));
+  const disIdx = claudeOff.indexOf("--disallowedTools");
+  assert.ok(disIdx >= 0 && claudeOff[disIdx + 1] === "WebFetch,WebSearch");
+  const claudeOn = buildClaudeArgs({ sandbox: "danger-full-access", network: true });
+  assert.ok(claudeOn.includes("--dangerously-skip-permissions"));
+  assert.equal(claudeOn.includes("--disallowedTools"), false);
+
+  const dshBin = makeExecutableWrapper(binDir, "dsh-mock", MOCK_DSH);
+  const rt = new SwarmRuntime(dataDir, {
+    appServer: new AppServerClient({ codexBin: MOCK_APP_SERVER }),
+    dshBin,
+  });
+  t.after(async () => { await rt.close(); });
+
+  // DSH saved with defaultSandbox=danger-full-access & defaultNetwork=false persists and spawns offline
+  await executeTool(rt, "app_save_harness", {
+    action: "override",
+    id: "dsh",
+    patch: { defaultSandbox: "danger-full-access", defaultNetwork: false },
+  });
+  assert.equal(rt.getEngines({ fresh: true }).dsh.defaultNetwork, false);
+
+  const meta = rt.setTitle({ title: "Full Offline", cwd: workDir, contextId: "ctx-full-offline" });
+  const swarmId = meta.swarmId;
+  const spDsh = rt.spawnWorkers(swarmId, "coordinator", {
+    name: "dsh-full-off",
+    engine: "dsh",
+    collab: false,
+    brief: "Offline full [[REPLY:ok]]",
+  });
+  assert.equal(spDsh.members[0].sandbox, "danger-full-access");
+  assert.equal(spDsh.members[0].network, false);
+  await waitFor(() => {
+    const m = rt.board.resolveSwarm(swarmId).members["dsh-full-off"];
+    return m.turns >= 1 && m.state === "waiting";
+  });
+  const logs = readDshLogs(logFile);
+  assert.equal(logs.length, 1);
+  const disabledIds = new Set(logs[0].patchEntries.filter((e) => e.disabled === true).map((e) => e.id));
+  for (const id of DSH_WEB_PLUGIN_IDS) {
+    assert.ok(disabledIds.has(id), `expected DSH --patch to disable ${id} when danger-full-access + network=false`);
+  }
+
+  // updateWorkerConfig: read-only -> danger-full-access auto-enables network, then explicit false disables it
+  rt.spawnWorkers(swarmId, "coordinator", {
+    name: "codex-toggle",
+    engine: "codex",
+    sandbox: "read-only",
+    network: false,
+    collab: false,
+    brief: "Initial [[REPLY:ok]]",
+  });
+  await waitFor(() => {
+    const m = rt.board.resolveSwarm(swarmId).members["codex-toggle"];
+    return m.turns >= 1 && m.state === "waiting";
+  });
+  const promoted = await rt.updateWorkerConfig(swarmId, "codex-toggle", { sandbox: "danger-full-access" });
+  assert.equal(promoted.member.sandbox, "danger-full-access");
+  assert.equal(promoted.member.network, true, "switching read-only -> danger-full-access without explicit network should auto-enable network");
+  const disabled = await rt.updateWorkerConfig(swarmId, "codex-toggle", { sandbox: "danger-full-access", network: false });
+  assert.equal(disabled.member.sandbox, "danger-full-access");
+  assert.equal(disabled.member.network, false, "explicit network=false on danger-full-access must persist");
 });
