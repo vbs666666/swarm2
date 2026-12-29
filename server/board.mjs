@@ -124,12 +124,22 @@ function normalizePostRecord(post) {
   };
 }
 
+function defaultBackendForEngine(engine, pure) {
+  if (engine === "agy") return pure ? "agy-pure" : "agy-stream";
+  if (engine === "dsh") return pure ? "dsh-pure" : "dsh-headless";
+  if (engine === "claude") return pure ? "claude-pure" : "claude-stream";
+  if (engine === "gemini") return pure ? "gemini-pure" : "gemini-stream";
+  if (engine === "opencode") return pure ? "opencode-pure" : "opencode-json";
+  if (engine === "codex") return pure ? "exec" : "app-server";
+  return "custom-cli";
+}
+
 function buildMember(spec, channels, ts) {
   const isCoord = spec.role === "coordinator";
-  const engine = spec.engine === "dsh" ? "dsh" : "codex";
+  const engine = (typeof spec.engine === "string" && spec.engine.trim()) ? spec.engine.trim().toLowerCase() : "codex";
   const pure = Boolean(spec.pure);
   const sandbox = spec.sandbox || (isCoord ? "danger-full-access" : "read-only");
-  const network = sandbox === "danger-full-access" ? true : Boolean(spec.network);
+  const network = typeof spec.network === "boolean" ? spec.network : sandbox === "danger-full-access";
   const collab = isCoord ? true : (typeof spec.collab === "boolean" ? spec.collab : !pure);
   const canSpawn = isCoord ? true : Boolean(spec.canSpawn);
   const readSeq = Number.isInteger(spec.read_seq) ? spec.read_seq : 0;
@@ -140,6 +150,7 @@ function buildMember(spec, channels, ts) {
     engine,
     addedBy: spec.addedBy ?? (isCoord ? null : "coordinator"),
     forkParent: spec.forkParent ?? null,
+    forkPending: Boolean(spec.forkPending),
     threadId: spec.threadId ?? null,
     threadPendingDelete: Boolean(spec.threadPendingDelete),
     state: spec.state || "waiting",
@@ -153,7 +164,7 @@ function buildMember(spec, channels, ts) {
     collab,
     canSpawn,
     pure,
-    backend: spec.backend || (engine === "dsh" ? "dsh-headless" : (pure ? "exec" : "app-server")),
+    backend: spec.backend || defaultBackendForEngine(engine, pure),
     workspace: spec.workspace ?? null,
     channels,
     read_seq: readSeq,
@@ -272,7 +283,7 @@ export class BoardStore extends EventEmitter {
           m.channels = ["main", ...(Array.isArray(m.channels) ? m.channels.filter((c) => c !== "main") : [])];
           dirty = true;
         }
-        if (m.engine !== "codex" && m.engine !== "dsh") { m.engine = "codex"; dirty = true; }
+        if (typeof m.engine !== "string" || !m.engine.trim()) { m.engine = "codex"; dirty = true; }
         if (!Array.isArray(m.ownedPaths)) { m.ownedPaths = []; dirty = true; }
         if (!Array.isArray(m.scopeViolations)) { m.scopeViolations = []; dirty = true; }
         if (typeof m.collab !== "boolean") { m.collab = m.role === "coordinator" ? true : !m.pure; dirty = true; }
@@ -445,6 +456,7 @@ export class BoardStore extends EventEmitter {
         defaultEffort: "medium",
         defaultPure: false,
         quotaTier: null,
+        policy: null,
         createdAt: ts,
         updatedAt: ts,
         doneAt: null,
@@ -459,7 +471,7 @@ export class BoardStore extends EventEmitter {
     if (typeof title === "string" && title.trim()) session.meta.title = title.trim();
     if (typeof cwd === "string" && cwd.trim()) session.meta.cwd = path.resolve(cwd);
     if (typeof contextId === "string" && contextId.trim()) session.meta.contextId = contextId;
-    for (const k of ["quotaTier", "defaultEngine", "defaultModel", "defaultEffort", "defaultPure", "planPath"]) {
+    for (const k of ["quotaTier", "defaultEngine", "defaultModel", "defaultEffort", "defaultPure", "planPath", "policy"]) {
       if (opts[k] !== undefined) session.meta[k] = opts[k];
     }
     session.meta.updatedAt = ts;
@@ -467,6 +479,19 @@ export class BoardStore extends EventEmitter {
     this.setActiveSwarmId(session.swarmId, { contextId: session.meta.contextId, cwd: session.meta.cwd });
     this.emit("swarm", { swarmId: session.swarmId, created: !currentId, meta: session.meta });
     return session;
+  }
+
+  updateSwarmMeta(swarmId, patch = {}) {
+    const session = this.resolveSwarm(swarmId);
+    const ts = nowIso();
+    if (typeof patch.title === "string" && patch.title.trim()) session.meta.title = patch.title.trim();
+    for (const k of ["quotaTier", "defaultEngine", "defaultModel", "defaultEffort", "defaultPure", "planPath", "policy"]) {
+      if (patch[k] !== undefined) session.meta[k] = patch[k];
+    }
+    session.meta.updatedAt = ts;
+    this.#save(session, "meta.json", session.meta);
+    this.emit("swarm", { swarmId: session.swarmId, created: false, meta: session.meta });
+    return session.meta;
   }
 
   createChannel(swarmId, { channel, topic = "", fromSeq = null, creator = "coordinator" }) {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ArtifactStore } from "./artifacts.mjs";
@@ -13,20 +14,40 @@ import {
   runPureExecTurn,
   toSandboxPolicy,
 } from "./engines/codex-driver.mjs";
+import { AgyDriver } from "./engines/agy-driver.mjs";
+import { ClaudeDriver } from "./engines/claude-driver.mjs";
+import { CustomCliDriver } from "./engines/custom-driver.mjs";
 import { DshDriver } from "./engines/dsh-driver.mjs";
+import { GeminiDriver } from "./engines/gemini-driver.mjs";
+import { OpenCodeDriver } from "./engines/opencode-driver.mjs";
 import {
   defaultEffortForEngine,
+  deleteCustomHarness,
   detectEngines,
+  EFFORT_LEVELS,
   ENGINE_META,
   ENGINE_SANDBOX_MODEL,
   ENGINES,
   normalizeEngine,
+  registerBuiltins,
+  removeHarness,
+  upsertCustomHarness,
+  upsertHarnessOverride,
 } from "./engines/index.mjs";
 import {
   isFileWithinOwnedPaths,
   isPathSubset,
   normalizeOwnedPaths,
 } from "./path-lock.mjs";
+import {
+  DEFAULT_POLICY,
+  enforcePolicy,
+  getGlobalPolicy,
+  normalizePolicy,
+  resolveEffectivePolicy,
+  SANDBOX_RANK as POLICY_SANDBOX_RANK,
+  setGlobalPolicy,
+} from "./policy.mjs";
 import {
   getMaxConcurrentConfig,
   getQuotaTierConfig,
@@ -47,12 +68,11 @@ import {
   resolveCanonicalPath,
 } from "./worktree.mjs";
 
-export const SANDBOX_RANK = Object.freeze({ "read-only": 0, "workspace-write": 1, "danger-full-access": 2 });
-const EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]);
+export const SANDBOX_RANK = POLICY_SANDBOX_RANK;
 const RETRY_CAPS_MS = [3_000, 8_000, 18_000, 36_000, 72_000, 144_000];
 const DEFAULT_SPILL_CHARS = 4_000;
 const SPILL_PREVIEW_CHARS = 600;
-const ENGINE_ROUTING_RULE_RE = /\b(?:codex|dsh|deepseek|engine|routing|onboarding|canSpawn|ownedPaths)\b|路由|冷启动|初始化|派活/i;
+const ENGINE_ROUTING_RULE_RE = /\b(?:agy|antigravity|codex|claude|dsh|deepseek|gemini|opencode|engine|harness|routing|onboarding|canSpawn|ownedPaths)\b|路由|冷启动|初始化|派活/i;
 const STARTUP_RITUAL_RE = /\bRTK\.md\b|mem-search|claude-mem/i;
 const INTERACTIVE_CMD_RE = /\bpython3?\b[^\n]*\s-i\b|for\s+\w+\s+in\s+sys\.stdin\b|\bstty\s+-echo\b/i;
 const RESUME_RETRY_PROMPT =
@@ -114,8 +134,13 @@ function abortableSleep(ms, signal) {
 }
 
 function backendFor(engine, pure) {
+  if (engine === "agy") return pure ? "agy-pure" : "agy-stream";
   if (engine === "dsh") return pure ? "dsh-pure" : "dsh-headless";
-  return pure ? "exec" : "app-server";
+  if (engine === "claude") return pure ? "claude-pure" : "claude-stream";
+  if (engine === "gemini") return pure ? "gemini-pure" : "gemini-stream";
+  if (engine === "opencode") return pure ? "opencode-pure" : "opencode-json";
+  if (engine === "codex") return pure ? "exec" : "app-server";
+  return "custom-cli";
 }
 
 function makeSpillPreview(text, maxChars = SPILL_PREVIEW_CHARS) {
@@ -178,6 +203,28 @@ const TOOL_ARTIFACT = fnTool(
   ["action"]
 );
 
+const TOOL_SPAWN_HELPER = fnTool(
+  "spawn_helper",
+  "Delegate subtask(s) to helper worker(s) within your sandbox, network, and ownedPaths permissions. Child canSpawn is forced to false.",
+  {
+    name: S,
+    brief: S,
+    engine: S,
+    n: I(1, MAX_CONCURRENT_LIMIT),
+    tasks: { type: "array", items: S, minItems: 1, maxItems: MAX_CONCURRENT_LIMIT },
+    sandbox: { type: "string", enum: Object.keys(SANDBOX_RANK) },
+    network: B,
+    ownedPaths: { type: "array", items: S },
+    collab: B,
+    pure: B,
+    model: S,
+    effort: { type: "string", enum: [...EFFORT_LEVELS] },
+    channels: { type: "array", items: S },
+    workspace: { type: "string", enum: ["shared", "worktree"] },
+  },
+  ["name", "brief"]
+);
+
 const TOOL_SPAWN_DSH = fnTool(
   "spawn_dsh",
   "Delegate deterministic subtask(s) to DSH helper worker(s). Child engine is forced to 'dsh', canSpawn is forced to false, sandbox/network cannot exceed yours, and writer ownedPaths must stay within your ownedPaths.",
@@ -201,7 +248,7 @@ const TOOL_SPAWN_DSH = fnTool(
 
 const TOOL_MANAGE_HELPERS = fnTool(
   "manage_helpers",
-  "Inspect, interrupt, or permanently kill DSH helper worker(s) you spawned.",
+  "Inspect, interrupt, or permanently kill helper worker(s) you spawned.",
   {
     action: { type: "string", enum: ["status", "interrupt", "kill"] },
     name: S,
@@ -216,7 +263,7 @@ export function buildCodexWorkerTools({ collab = true, canSpawn = false } = {}) 
   }
   tools.push(TOOL_ARTIFACT);
   if (canSpawn) {
-    tools.push(TOOL_SPAWN_DSH, TOOL_MANAGE_HELPERS);
+    tools.push(TOOL_SPAWN_HELPER, TOOL_SPAWN_DSH, TOOL_MANAGE_HELPERS);
   }
   return tools;
 }
@@ -225,7 +272,7 @@ function buildWorkerInstructions(session, m, opts = {}) {
   const adder = m.addedBy || "coordinator";
   const engine = m.engine || "codex";
   const eLabel = ENGINE_META[engine]?.label || engine;
-  const networkEnabled = m.sandbox === "danger-full-access" || Boolean(m.network);
+  const networkEnabled = Boolean(m.network);
   const netLabel = networkEnabled ? "enabled" : "disabled";
   const detachedFull = m.sandbox === "danger-full-access" && Array.isArray(m.ownedPaths) && m.ownedPaths.length === 0;
   const scopeText = detachedFull
@@ -238,8 +285,8 @@ function buildWorkerInstructions(session, m, opts = {}) {
     : `Shared workspace: ${m.workspace?.actualCwd || session.meta.cwd} | ${scopeText}.`;
 
   if (m.pure || !m.collab) {
-    const toolNote = engine === "codex"
-      ? `Tools: \`artifact\` (put/get/list)${m.canSpawn ? ", `spawn_dsh` (delegate deterministic DSH helpers within your sandbox/network/ownedPaths), `manage_helpers` (status/interrupt/kill)" : ""}. No board bridge.`
+    const toolNote = (engine === "codex" || m.canSpawn)
+      ? `Tools: \`artifact\` (put/get/list)${m.canSpawn ? ", `spawn_helper`, `spawn_dsh` (delegate helpers within your sandbox/network/ownedPaths), `manage_helpers` (status/interrupt/kill)" : ""}. No board bridge.`
       : "No board bridge (fast standalone execution). Your final answer will be returned directly (and auto-spilled to an artifact if large).";
     return `You are @${m.name}, a ${m.pure ? "pure zero-memory " : "non-collab "}${eLabel} worker in Swarm² "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox} | Network: ${netLabel}
 ${ws}
@@ -248,11 +295,11 @@ ${toolNote}
 - Deliver a complete, evidence-backed final answer citing exact file paths, commands run, and results.`;
   }
 
-  const toolNames = engine === "dsh"
-    ? "MCP tools: `post_message`, `read_board`, `artifact` (put/get/list)."
-    : `Tools: \`post_message\`, \`read_board\`, \`artifact\` (put/get/list)${m.canSpawn ? ", `spawn_dsh`, `manage_helpers`" : ""}.`;
-  const spawnNote = m.canSpawn && engine === "codex"
-    ? "\n- You may delegate well-specified deterministic subtasks to DSH helpers via `spawn_dsh`. Keep their sandbox, `network`, and `ownedPaths` inside yours, and `kill` finished helpers before reporting done."
+  const toolNames = engine === "codex"
+    ? `Tools: \`post_message\`, \`read_board\`, \`artifact\` (put/get/list)${m.canSpawn ? ", `spawn_helper`, `spawn_dsh`, `manage_helpers`" : ""}.`
+    : `MCP tools: \`post_message\`, \`read_board\`, \`artifact\` (put/get/list)${m.canSpawn ? ", `spawn_helper`, `spawn_dsh`, `manage_helpers`" : ""}.`;
+  const spawnNote = m.canSpawn
+    ? "\n- You may delegate subtasks to helper workers via `spawn_helper` (or `spawn_dsh` for deterministic DSH helpers). Keep their sandbox, `network`, and `ownedPaths` inside yours, and `kill` finished helpers before reporting done."
     : "";
   const base = `You are @${m.name}, a ${eLabel} worker in Swarm² "${session.meta.title}". Added by: @${adder} | Sandbox: ${m.sandbox} | Network: ${netLabel} | Channels: ${(m.channels || ["main"]).map((c) => `#${c}`).join(", ")}
 ${ws}
@@ -289,10 +336,22 @@ export class SwarmRuntime {
     this.bridge = new BoardBridge({
       onToolCall: (req) => this._handleWorkerToolCall(req.swarmId, req.workerName, req.tool, req.arguments),
     });
-    this.dshDriver = opts.dshDriver || opts.drivers?.dsh || new DshDriver({ dshBin: opts.dshBin });
+    this.drivers = {
+      agy: opts.agyDriver || opts.drivers?.agy || new AgyDriver({ agyBin: opts.agyBin }),
+      dsh: opts.dshDriver || opts.drivers?.dsh || new DshDriver({ dshBin: opts.dshBin }),
+      claude: opts.claudeDriver || opts.drivers?.claude || new ClaudeDriver({ claudeBin: opts.claudeBin }),
+      gemini: opts.geminiDriver || opts.drivers?.gemini || new GeminiDriver({ geminiBin: opts.geminiBin }),
+      opencode: opts.opencodeDriver || opts.drivers?.opencode || new OpenCodeDriver({ opencodeBin: opts.opencodeBin }),
+      custom: opts.customDriver || opts.drivers?.custom || new CustomCliDriver(),
+    };
+    this.dshDriver = this.drivers.dsh;
     this.binOverrides = {
+      agyBin: opts.agyBin || null,
       codexBin: opts.codexBin || null,
+      claudeBin: opts.claudeBin || null,
       dshBin: opts.dshBin || null,
+      geminiBin: opts.geminiBin || null,
+      opencodeBin: opts.opencodeBin || null,
     };
     Object.assign(this, {
       threadIndex: new Map(),
@@ -302,9 +361,11 @@ export class SwarmRuntime {
       stallTimers: new Map(),
       closed: false,
       _cachedCodexModels: null,
+      _fetchedCatalog: {},
       _enginesCache: null,
       _lastRouting: null,
     });
+    this._loadModelCache();
     for (const s of this.board.sessions.values()) {
       for (const m of Object.values(s.members)) {
         if (m.threadId) this.threadIndex.set(m.threadId, { swarmId: s.swarmId, name: m.name });
@@ -404,11 +465,20 @@ export class SwarmRuntime {
     for (const [ev, fn] of Object.entries(listeners)) this.appServer.on(ev, fn);
   }
 
-  setTitle({ swarmId, contextId = null, title, cwd, newSwarm = false, quotaTier, defaultEngine, defaultModel, defaultEffort, defaultPure, planPath }) {
+  _driverFor(engine) {
+    if (engine === "codex") return null;
+    return this.drivers[engine] || this.drivers.custom;
+  }
+
+  _normalizeEngine(raw, fallback = "codex") {
+    return normalizeEngine(raw, fallback, { dataDir: this.dataDir });
+  }
+
+  setTitle({ swarmId, contextId = null, title, cwd, newSwarm = false, quotaTier, defaultEngine, defaultModel, defaultEffort, defaultPure, planPath, policy }) {
     assert(typeof title === "string" && title.trim(), "title is required.");
     assert(!defaultEffort || EFFORT_LEVELS.has(defaultEffort), `Invalid defaultEffort "${defaultEffort}".`);
     assert(defaultPure === undefined || typeof defaultPure === "boolean", "defaultPure must be a boolean.");
-    const normEngine = defaultEngine !== undefined ? normalizeEngine(defaultEngine) : undefined;
+    const normEngine = defaultEngine !== undefined ? this._normalizeEngine(defaultEngine) : undefined;
     const activeId = !swarmId && !newSwarm ? this.board.getActiveSwarmId(contextId) : null;
     const active = activeId ? this.board.sessions.get(activeId) : null;
     const existing = (!newSwarm && swarmId) ? this.board.sessions.get(swarmId) : active;
@@ -423,6 +493,9 @@ export class SwarmRuntime {
     const model = defaultModel !== undefined
       ? (effectiveDefaultEngine === "codex" ? this._normModel(defaultModel) : (defaultModel ? String(defaultModel).trim() : null))
       : undefined;
+    const normPolicy = policy !== undefined
+      ? (policy === null ? null : normalizePolicy(policy, getGlobalPolicy(this.dataDir)))
+      : undefined;
     return this.board.createOrRenameSwarm({
       swarmId,
       contextId,
@@ -434,8 +507,244 @@ export class SwarmRuntime {
       defaultModel: model,
       ...(nextDefaultEffort !== undefined ? { defaultEffort: nextDefaultEffort } : {}),
       ...(defaultPure !== undefined ? { defaultPure } : {}),
+      ...(normPolicy !== undefined ? { policy: normPolicy } : {}),
       planPath,
     }).meta;
+  }
+
+  updateSwarmConfig(swarmId, { title, defaultEngine, defaultModel, defaultEffort, defaultPure, policy, contextId = null } = {}) {
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    assert(defaultEffort === undefined || defaultEffort === null || EFFORT_LEVELS.has(defaultEffort), `Invalid defaultEffort "${defaultEffort}".`);
+    assert(defaultPure === undefined || typeof defaultPure === "boolean", "defaultPure must be a boolean.");
+    const patch = {};
+    if (typeof title === "string" && title.trim()) patch.title = title.trim();
+    if (defaultEngine !== undefined) {
+      patch.defaultEngine = this._normalizeEngine(defaultEngine);
+    }
+    const effectiveEngine = patch.defaultEngine || session.meta.defaultEngine || "codex";
+    if (defaultModel !== undefined) {
+      patch.defaultModel = defaultModel
+        ? (effectiveEngine === "codex" ? this._normModel(defaultModel) : String(defaultModel).trim())
+        : null;
+    }
+    if (defaultEffort !== undefined) patch.defaultEffort = defaultEffort || defaultEffortForEngine(effectiveEngine);
+    if (defaultPure !== undefined) patch.defaultPure = Boolean(defaultPure);
+    if (policy !== undefined) {
+      patch.policy = policy === null ? null : normalizePolicy(policy, getGlobalPolicy(this.dataDir));
+    }
+    return this.board.updateSwarmMeta(session.swarmId, patch);
+  }
+
+  getPolicy(swarmId = null, { contextId = null } = {}) {
+    const globalPolicy = getGlobalPolicy(this.dataDir);
+    if (!swarmId && !contextId) {
+      return { globalPolicy, swarmPolicy: null, effectivePolicy: globalPolicy };
+    }
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    const swarmPolicy = session.meta.policy || null;
+    return {
+      swarmId: session.swarmId,
+      globalPolicy,
+      swarmPolicy,
+      effectivePolicy: resolveEffectivePolicy(this.dataDir, swarmPolicy),
+    };
+  }
+
+  updatePolicy({ scope = "global", swarmId = null, contextId = null, policy } = {}) {
+    if (scope === "swarm") {
+      const session = this.board.resolveSwarm(swarmId, { contextId });
+      const next = policy === null ? null : normalizePolicy(policy, getGlobalPolicy(this.dataDir));
+      this.board.updateSwarmMeta(session.swarmId, { policy: next });
+      return this.getPolicy(session.swarmId);
+    }
+    const saved = setGlobalPolicy(this.dataDir, policy || {});
+    return { globalPolicy: saved, swarmPolicy: null, effectivePolicy: saved };
+  }
+
+  updateHarness(id, patch = {}) {
+    const saved = upsertHarnessOverride(this.dataDir, id, patch);
+    this._enginesCache = null;
+    const key = String(id || "").trim().toLowerCase();
+    if (patch.bin !== undefined && this.drivers[key] && key !== "custom" && ENGINE_META[key]) {
+      const nextBin = this.getEngines({ fresh: true })[key]?.bin || this.drivers[key].bin;
+      if (nextBin !== this.drivers[key].bin && key === "agy") this.drivers[key]._cachedModels = null;
+      this.drivers[key].bin = nextBin;
+    }
+    const engines = this.getEngines({ fresh: true });
+    return { id: key, override: saved, engines, models: this.getCachedModels() };
+  }
+
+  addCustomHarness(spec) {
+    const saved = upsertCustomHarness(this.dataDir, spec);
+    this._enginesCache = null;
+    const engines = this.getEngines({ fresh: true });
+    return { harness: saved, engines, models: this.getCachedModels() };
+  }
+
+  deleteCustomHarness(id) {
+    const res = deleteCustomHarness(this.dataDir, id);
+    this._enginesCache = null;
+    const engines = this.getEngines({ fresh: true });
+    return { ...res, engines, models: this.getCachedModels() };
+  }
+
+  removeHarness(id) {
+    const res = removeHarness(this.dataDir, id);
+    this._enginesCache = null;
+    const engines = this.getEngines({ fresh: true });
+    return { ...res, engines, models: this.getCachedModels() };
+  }
+
+  _modelCachePath() {
+    return path.join(this.dataDir, "model-cache.json");
+  }
+
+  _loadModelCache() {
+    if (!this.dataDir) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(this._modelCachePath(), "utf8"));
+    } catch {
+      return;
+    }
+    const catalogs = parsed && typeof parsed.catalogs === "object" && !Array.isArray(parsed.catalogs)
+      ? parsed.catalogs
+      : null;
+    if (!catalogs) return;
+    for (const [id, list] of Object.entries(catalogs)) {
+      if (Array.isArray(list) && list.length > 0) this._fetchedCatalog[id] = list;
+    }
+    if (Array.isArray(this._fetchedCatalog.agy) && this._fetchedCatalog.agy.length > 0 && this.drivers?.agy) {
+      this.drivers.agy._cachedModels = this._fetchedCatalog.agy;
+    }
+    if (Array.isArray(this._fetchedCatalog.codex) && this._fetchedCatalog.codex.length > 0) {
+      this._cachedCodexModels = this._fetchedCatalog.codex;
+    }
+  }
+
+  _saveModelCache() {
+    if (!this.dataDir) return;
+    const file = this._modelCachePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    const payload = {
+      schemaVersion: 1,
+      catalogs: this._fetchedCatalog,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+
+  _filterCatalogByHidden(id, list, engines = null) {
+    if (!Array.isArray(list)) return [];
+    const em = (engines || this.getEngines())[id];
+    const hidden = new Set(Array.isArray(em?.hiddenModels) ? em.hiddenModels.map((s) => String(s || "").trim()).filter(Boolean) : []);
+    if (!hidden.size) return [...list];
+    return list.filter((m) => {
+      const slug = typeof m === "string" ? m.trim() : String(m?.slug || m?.id || "").trim();
+      return slug && !hidden.has(slug);
+    });
+  }
+
+  getFetchedModels() {
+    const engines = this.getEngines();
+    const out = {};
+    for (const [id, list] of Object.entries(this._fetchedCatalog)) {
+      out[id] = this._filterCatalogByHidden(id, list, engines);
+    }
+    return out;
+  }
+
+  async fetchModelsForHarness(id, { timeoutMs = 25_000 } = {}) {
+    const key = this._normalizeEngine(id);
+    const engines = this.getEngines({ fresh: true });
+    const em = engines[key];
+    let rawModels = [];
+    if (key === "agy") {
+      const driver = this.drivers.agy;
+      if (driver && typeof driver.refreshModels === "function") {
+        driver.bin = em?.bin || driver.bin;
+        rawModels = await driver.refreshModels({ timeoutMs, env: em?.env }).catch(() => []);
+      }
+      if (!rawModels.length) {
+        const existing = Array.isArray(this._fetchedCatalog.agy) && this._fetchedCatalog.agy.length > 0
+          ? this._filterCatalogByHidden("agy", this._fetchedCatalog.agy, engines)
+          : [];
+        return { id: key, catalog: existing, fetchedModels: this.getFetchedModels(), engines, models: this.getCachedModels() };
+      }
+    } else if (key === "codex") {
+      const localModels = Array.isArray(this._localModels()?.models) ? this._localModels().models : [];
+      let rpcModels = [];
+      try {
+        const res = await withTimeout(this.appServer.listModels({ all: true }), Math.min(timeoutMs, 6_000), "codex listModels");
+        rpcModels = Array.isArray(res?.models) ? res.models : [];
+      } catch {}
+      const bySlug = new Map();
+      const put = (m) => {
+        const slug = typeof m === "string" ? m.trim() : String(m?.slug || m?.id || "").trim();
+        if (!slug) return;
+        const prev = bySlug.get(slug);
+        const curEff = Array.isArray(m?.reasoningLevels) ? m.reasoningLevels : (Array.isArray(m?.supportedReasoningEfforts) ? m.supportedReasoningEfforts : []);
+        const prevEff = Array.isArray(prev?.reasoningLevels) ? prev.reasoningLevels : (Array.isArray(prev?.supportedReasoningEfforts) ? prev.supportedReasoningEfforts : []);
+        if (!prev || curEff.length > prevEff.length) bySlug.set(slug, m);
+      };
+      localModels.forEach(put);
+      rpcModels.forEach(put);
+      rawModels = [...bySlug.values()];
+      if (rawModels.length) this._cachedCodexModels = rawModels;
+    } else {
+      const driver = this._driverFor(key);
+      const listed = driver.listModels({
+        all: true,
+        extraModels: em?.extraModels || [],
+        hiddenModels: em?.hiddenModels || [],
+        defaultModelOverride: em?.defaultModel || null,
+        spec: em?.customSpec || null,
+      });
+      rawModels = Array.isArray(listed?.models) ? listed.models : [];
+    }
+
+    const seen = new Set();
+    const fullCatalog = [];
+    for (const m of rawModels) {
+      const slug = typeof m === "string" ? m.trim() : String(m?.slug || m?.id || "").trim();
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      fullCatalog.push(typeof m === "string"
+        ? { slug, name: slug, displayName: slug, reasoningLevels: [] }
+        : {
+            slug,
+            name: m.name || m.displayName || slug,
+            displayName: m.displayName || m.name || slug,
+            reasoningLevels: Array.isArray(m.reasoningLevels)
+              ? m.reasoningLevels
+              : (Array.isArray(m.supportedReasoningEfforts)
+                  ? m.supportedReasoningEfforts.map((r) => (typeof r === "string" ? r : r?.reasoningEffort || r?.effort)).filter(Boolean)
+                  : []),
+            ...(m.defaultReasoningEffort || m.defaultEffort ? { defaultReasoningEffort: m.defaultReasoningEffort || m.defaultEffort } : {}),
+            ...(m.variantSlugs ? { variantSlugs: m.variantSlugs } : {}),
+          });
+    }
+    if (fullCatalog.length > 0) {
+      this._fetchedCatalog[key] = fullCatalog;
+      this._saveModelCache();
+    }
+    const filteredCatalog = this._filterCatalogByHidden(key, fullCatalog.length > 0 ? fullCatalog : (this._fetchedCatalog[key] || []), engines);
+    return { id: key, catalog: filteredCatalog, fetchedModels: this.getFetchedModels(), engines, models: this.getCachedModels() };
+  }
+
+  async autoDetectHarnesses() {
+    this._enginesCache = null;
+    const scanned = this.getEngines({ fresh: true });
+    const { added, detected } = registerBuiltins(this.dataDir, scanned);
+    this._enginesCache = null;
+    const engines = this.getEngines({ fresh: true });
+    return { added, detected, engines, models: this.getCachedModels(), fetchedModels: this.getFetchedModels() };
   }
 
   setPlan(swarmId, { contextId = null, goal, tasks, threads, plan } = {}) {
@@ -466,45 +775,101 @@ export class SwarmRuntime {
     if (!fresh && this._enginesCache && now - this._enginesCache.at < 30_000) {
       return this._enginesCache.value;
     }
-    const value = detectEngines(this.binOverrides);
+    const value = detectEngines(this.binOverrides, { dataDir: this.dataDir });
     this._enginesCache = { at: now, value };
     return value;
   }
 
-  async listModels({ all = false, engine = null } = {}) {
-    const engines = this.getEngines();
+  _mergeExtraModels(baseModels, engineMeta) {
+    const hidden = new Set(Array.isArray(engineMeta?.hiddenModels) ? engineMeta.hiddenModels.map((s) => String(s || "").trim()).filter(Boolean) : []);
+    const seen = new Set();
+    const out = [];
+    const push = (m) => {
+      const slug = typeof m === "string" ? m.trim() : String(m?.slug || m?.id || "").trim();
+      if (!slug || hidden.has(slug) || seen.has(slug)) return;
+      seen.add(slug);
+      out.push(typeof m === "string"
+        ? { slug, name: slug, displayName: slug, isDefault: engineMeta?.defaultModel === slug, reasoningLevels: [] }
+        : { ...m, slug, isDefault: engineMeta?.defaultModel ? engineMeta.defaultModel === slug : Boolean(m.isDefault) });
+    };
+    for (const m of Array.isArray(baseModels) ? baseModels : []) push(m);
+    if (engineMeta?.defaultModel) push(engineMeta.defaultModel);
+    for (const s of Array.isArray(engineMeta?.extraModels) ? engineMeta.extraModels : []) push(s);
+    if (engineMeta?.defaultModel) {
+      const idx = out.findIndex((m) => m.slug === engineMeta.defaultModel);
+      if (idx > 0) out.unshift(out.splice(idx, 1)[0]);
+    }
+    return out;
+  }
+
+  async listModels({ all = false, engine = null, fresh = false } = {}) {
+    const engines = this.getEngines({ fresh });
     if (engine) {
-      const e = normalizeEngine(engine);
-      if (e === "dsh") return { engine: "dsh", ...this.dshDriver.listModels({ all }), engines };
+      const e = this._normalizeEngine(engine);
+      const em = engines[e];
+      if (e !== "codex") {
+        const driver = this._driverFor(e);
+        if (e === "agy" && (fresh || driver._cachedModels === null) && em?.available && typeof driver.refreshModels === "function") {
+          driver.bin = em.bin || driver.bin;
+          await driver.refreshModels({ env: em.env }).catch(() => []);
+        }
+        const listed = driver.listModels({
+          all,
+          extraModels: em?.extraModels || [],
+          hiddenModels: em?.hiddenModels || [],
+          defaultModelOverride: em?.defaultModel || null,
+          spec: em?.customSpec || null,
+        });
+        return { engine: e, ...listed, models: this._mergeExtraModels(listed.models, em), engines };
+      }
     }
     const res = await this.appServer.listModels({ all });
     if (!all && Array.isArray(res?.models) && res.models.length) this._cachedCodexModels = res.models;
-    return { engine: "codex", ...res, engines };
+    const codexModels = this._mergeExtraModels(res?.models || [], engines.codex);
+    return { engine: "codex", ...res, models: codexModels, engines };
   }
 
   getCachedModels(engine = null) {
-    if (engine === "codex") return this._cachedCodexModels || this._localModels().models || [];
-    if (engine === "dsh") {
-      try { return this.dshDriver.listModels({ all: false }).models || []; } catch { return []; }
-    }
-    return {
-      codex: this._cachedCodexModels || this._localModels().models || [],
-      dsh: (() => { try { return this.dshDriver.listModels({ all: false }).models || []; } catch { return []; } })(),
+    const engines = this.getEngines();
+    const loadFor = (id) => {
+      const em = engines[id];
+      if (id === "codex") return this._mergeExtraModels(this._cachedCodexModels || this._localModels().models || [], em);
+      try {
+        const driver = this._driverFor(id);
+        const listed = driver.listModels({
+          all: false,
+          extraModels: em?.extraModels || [],
+          hiddenModels: em?.hiddenModels || [],
+          defaultModelOverride: em?.defaultModel || null,
+          spec: em?.customSpec || null,
+        });
+        return this._mergeExtraModels(listed?.models || [], em);
+      } catch {
+        return this._mergeExtraModels([], em);
+      }
     };
+    if (engine) return loadFor(engine);
+    const out = {};
+    for (const id of Object.keys(engines)) out[id] = loadFor(id);
+    return out;
   }
 
   async discoverEnvironment({ fresh = true, timeoutMs = 4000 } = {}) {
     const detected = this.getEngines({ fresh });
+    const ids = Object.keys(detected);
     const entries = await Promise.all(
-      ENGINES.map(async (id) => {
+      ids.map(async (id) => {
         const meta = detected[id] || { id, label: ENGINE_META[id]?.label || id, available: false, bin: null };
         const base = {
           id,
           label: meta.label,
+          builtin: Boolean(meta.builtin),
+          enabled: meta.enabled !== false,
           available: Boolean(meta.available),
           bin: meta.bin || null,
-          defaultEffort: defaultEffortForEngine(id),
-          sandboxModel: ENGINE_SANDBOX_MODEL[id] || "native-os-sandbox",
+          defaultEffort: meta.defaultEffort || defaultEffortForEngine(id),
+          sandboxModel: meta.sandboxModel || ENGINE_SANDBOX_MODEL[id] || "custom-cli",
+          capabilities: meta.capabilities || {},
         };
         if (!base.available) return base;
         try {
@@ -516,16 +881,28 @@ export class SwarmRuntime {
               listed = this._localModels();
             }
           } else {
-            listed = this.dshDriver.listModels({ all: false });
+            const driver = this._driverFor(id);
+            if (id === "agy" && fresh && typeof driver.refreshModels === "function") {
+              driver.bin = meta.bin || driver.bin;
+              await driver.refreshModels({ timeoutMs, env: meta.env }).catch(() => []);
+            }
+            listed = driver.listModels({
+              all: false,
+              extraModels: meta.extraModels || [],
+              hiddenModels: meta.hiddenModels || [],
+              defaultModelOverride: meta.defaultModel || null,
+              spec: meta.customSpec || null,
+            });
           }
+          const merged = this._mergeExtraModels(listed?.models || [], meta);
           return {
             ...base,
-            defaultModel: listed?.defaultModel || null,
-            modelCount: Array.isArray(listed?.models) ? listed.models.length : 0,
+            defaultModel: meta.defaultModel || listed?.defaultModel || null,
+            modelCount: merged.length,
             ...(listed?.error ? { error: listed.error } : {}),
           };
         } catch (err) {
-          return { ...base, defaultModel: null, modelCount: 0, error: err?.message || String(err) };
+          return { ...base, defaultModel: meta.defaultModel || null, modelCount: 0, error: err?.message || String(err) };
         }
       })
     );
@@ -583,7 +960,7 @@ export class SwarmRuntime {
             resolvedModel: em.resolvedModel,
             effort: em.effort,
             sandbox: em.sandbox,
-            network: em.sandbox === "danger-full-access" ? true : Boolean(em.network),
+            network: Boolean(em.network),
             ownedPaths: em.ownedPaths,
             collab: Boolean(em.collab),
             canSpawn: Boolean(em.canSpawn),
@@ -748,23 +1125,30 @@ export class SwarmRuntime {
     const callerMember = existingSession?.members?.[caller] || null;
     if (isWorkerCaller) {
       assert(callerMember && !callerMember.killed, `Unknown or killed caller "@${caller}".`);
-      assert(callerMember.canSpawn === true && (callerMember.engine || "codex") === "codex",
-        "Permission denied: only Codex workers with canSpawn=true can spawn DSH helpers.");
-      if (engine !== undefined && engine !== null && engine !== "") {
-        const requested = normalizeEngine(engine);
-        assert(requested === "dsh", "Workers can only spawn DSH helpers (engine=\"dsh\"); spawning Codex sub-workers is forbidden.");
-      }
-      assert(explicitCanSpawn !== true, "DSH helper workers cannot be granted canSpawn=true.");
+      const callerEngine = callerMember.engine || "codex";
+      const callerCaps = this.getEngines()[callerEngine]?.capabilities || {};
+      assert(callerMember.canSpawn === true && callerCaps.canSpawn === true,
+        `Permission denied: @${caller} (${callerEngine}) cannot spawn helpers (requires canSpawn=true on a spawn-capable harness).`);
+      assert(explicitCanSpawn !== true, "Helper workers cannot be granted canSpawn=true.");
     }
 
+    const enginesMap = this.getEngines();
+    const defaultHelperEngine = enginesMap.dsh?.available !== false ? "dsh" : (callerMember?.engine || "codex");
     const effectiveEngine = isWorkerCaller
-      ? "dsh"
-      : normalizeEngine(engine ?? existingSession?.meta?.defaultEngine ?? "codex");
-    const effectiveCanSpawn = isWorkerCaller ? false : Boolean(explicitCanSpawn);
+      ? this._normalizeEngine(engine ?? defaultHelperEngine)
+      : this._normalizeEngine(engine ?? existingSession?.meta?.defaultEngine ?? "codex");
+    const engineMeta = enginesMap[effectiveEngine];
+    assert(engineMeta, `Unknown harness "${effectiveEngine}".`);
+    assert(engineMeta.enabled !== false, `Harness "${effectiveEngine}" is disabled in Swarm² settings.`);
 
-    // HARD RULE: Only Codex workers can spawn DSH sub-workers.
-    if (effectiveCanSpawn && effectiveEngine !== "codex") {
-      throw new Error("Only Codex workers can be granted canSpawn=true; DSH workers cannot spawn sub-workers");
+    const policy = resolveEffectivePolicy(this.dataDir, existingSession?.meta?.policy || null);
+    const effectiveCanSpawn = isWorkerCaller
+      ? false
+      : (explicitCanSpawn !== undefined && explicitCanSpawn !== null ? Boolean(explicitCanSpawn) : Boolean(policy.defaultCanSpawn && engineMeta.capabilities?.canSpawn));
+
+    // Only harnesses with capabilities.canSpawn may be granted canSpawn=true (configurable in harness settings).
+    if (effectiveCanSpawn && !engineMeta.capabilities?.canSpawn) {
+      throw new Error(`Only spawn-capable harnesses can be granted canSpawn=true; "${effectiveEngine}" has canSpawn disabled (enable it in Harness settings or use codex/claude).`);
     }
 
     const prePure = resolvePureMode({ explicit: explicitPure, swarm: existingSession?.meta });
@@ -793,13 +1177,20 @@ export class SwarmRuntime {
     assert(!isWorkerCaller || cwd === undefined, "Permission denied: workers cannot override cwd.");
 
     const wsMode = workspace === "inherit" || workspace === undefined || workspace === null || workspace === ""
-      ? "shared"
+      ? (policy.defaultWorkspace || "shared")
       : workspace;
     assert(wsMode === "shared" || wsMode === "worktree", `Invalid workspace "${workspace}". Expected "shared" or "worktree".`);
 
-    const effectiveSandbox = sandbox || "read-only";
+    const effectiveSandbox = sandbox || engineMeta.defaultSandbox || policy.defaultSandbox || "read-only";
     assert(Object.hasOwn(SANDBOX_RANK, effectiveSandbox), `Invalid sandbox "${effectiveSandbox}".`);
-    const effectiveNetwork = effectiveSandbox === "danger-full-access" ? true : Boolean(explicitNetwork);
+    const usesEngineSandbox = !sandbox || sandbox === engineMeta.defaultSandbox;
+    const hasEngineNet = usesEngineSandbox && engineMeta.defaultNetwork !== null && engineMeta.defaultNetwork !== undefined;
+    const defaultNet = hasEngineNet
+      ? Boolean(engineMeta.defaultNetwork)
+      : (effectiveSandbox === "danger-full-access" ? true : Boolean(policy.defaultNetwork));
+    const effectiveNetwork = explicitNetwork !== undefined && explicitNetwork !== null
+      ? Boolean(explicitNetwork)
+      : (effectiveEngine === "dsh" && effectiveSandbox !== "danger-full-access" ? false : defaultNet);
     if (effectiveEngine === "dsh" && effectiveNetwork && effectiveSandbox !== "danger-full-access") {
       throw new Error(
         `DSH does not natively enforce network=true inside sandbox="${effectiveSandbox}". ` +
@@ -817,7 +1208,7 @@ export class SwarmRuntime {
         SANDBOX_RANK[effectiveSandbox] <= SANDBOX_RANK[liveCaller.sandbox],
         `Permission denied: @${caller} (${liveCaller.sandbox}) cannot spawn "${effectiveSandbox}" helper.`
       );
-      const parentNetwork = liveCaller.sandbox === "danger-full-access" ? true : Boolean(liveCaller.network);
+      const parentNetwork = Boolean(liveCaller.network);
       assert(
         !effectiveNetwork || parentNetwork,
         `Permission denied: @${caller} (network=false) cannot spawn a network=true helper.`
@@ -860,18 +1251,31 @@ export class SwarmRuntime {
 
     // Orthogonal collab axis default:
     // - pure:true -> default false
-    // - worker-spawned DSH helper -> default false (zero-bridge fast path)
-    // - coordinator-spawned non-pure worker -> default true
+    // - worker-spawned helper -> default false (zero-bridge fast path)
+    // - coordinator-spawned non-pure worker -> policy.defaultCollab (default true)
+    const defaultCollabForEngine = engineMeta.defaultCollab !== null && engineMeta.defaultCollab !== undefined
+      ? Boolean(engineMeta.defaultCollab)
+      : (policy.defaultCollab !== false);
     const effectiveCollab = typeof explicitCollab === "boolean"
       ? (pure ? false : explicitCollab)
       : (pure || isWorkerCaller)
         ? false
-        : true;
+        : defaultCollabForEngine;
+
+    enforcePolicy(policy, {
+      engine: effectiveEngine,
+      sandbox: effectiveSandbox,
+      network: effectiveNetwork,
+      ownedPaths: effectiveOwnedPaths,
+      collab: effectiveCollab,
+      canSpawn: effectiveCanSpawn,
+      workspace: wsMode,
+    }, baseCwd);
 
     const forkSource = fork ? session.members[fork] : null;
     if (fork) {
       assert(fork !== "coordinator", "Cannot fork coordinator. Reference #seq posts instead.");
-      assert(effectiveEngine !== "dsh", 'Engine "dsh" does not support session fork; spawn a fresh worker and reference #seq posts instead.');
+      assert(engineMeta.capabilities?.fork === true, `Engine "${effectiveEngine}" does not support session fork; spawn a fresh worker and reference #seq posts instead.`);
       assert(forkSource && !forkSource.killed && forkSource.threadId, `Fork source "@${fork}" must be a live worker with an active session.`);
       assert((forkSource.engine || "codex") === effectiveEngine, `Cannot fork ${forkSource.engine || "codex"} worker "@${fork}" into engine "${effectiveEngine}".`);
       assert(!forkSource.pure, `Cannot fork pure zero-memory worker "@${fork}".`);
@@ -901,7 +1305,7 @@ export class SwarmRuntime {
     const sameAsSwarmDefaultEngine = effectiveEngine === (session.meta.defaultEngine || "codex");
     let resolvedModel = model !== undefined
       ? (effectiveEngine === "codex" ? this._normModel(model) : (model ? String(model).trim() : null))
-      : (sameAsSwarmDefaultEngine ? (session.meta.defaultModel || null) : null);
+      : (sameAsSwarmDefaultEngine ? (session.meta.defaultModel || engineMeta.defaultModel || null) : (engineMeta.defaultModel || null));
     if (pure && effectiveEngine === "codex") {
       if (model && isRoutingGroupModel(resolvedModel)) {
         throw new Error(`Routing group model "${resolvedModel}" cannot be used with pure=true.`);
@@ -910,7 +1314,7 @@ export class SwarmRuntime {
         resolvedModel = null;
       }
     }
-    const resolvedEffort = effort ?? (sameAsSwarmDefaultEngine ? session.meta.defaultEffort : null) ?? defaultEffortForEngine(effectiveEngine);
+    const resolvedEffort = effort ?? (sameAsSwarmDefaultEngine ? session.meta.defaultEffort : null) ?? engineMeta.defaultEffort ?? defaultEffortForEngine(effectiveEngine);
 
     // Workspace policy: ALWAYS shared by default; createWorktree ONLY on explicit workspace: "worktree".
     const workspaces = [];
@@ -944,6 +1348,7 @@ export class SwarmRuntime {
         engine: effectiveEngine,
         addedBy: caller,
         forkParent: forkSource?.name || null,
+        forkPending: Boolean(forkSource && effectiveEngine !== "codex"),
         model: resolvedModel,
         effort: resolvedEffort,
         sandbox: effectiveSandbox,
@@ -1065,6 +1470,165 @@ export class SwarmRuntime {
     };
   }
 
+  updateWorkerConfig(swarmId, caller, args = {}) {
+    const {
+      name,
+      engine,
+      model,
+      effort,
+      sandbox,
+      network,
+      ownedPaths,
+      collab,
+      canSpawn,
+      channels,
+      reason,
+      resume = false,
+      contextId = null,
+    } = args;
+    const session = this.board.resolveSwarm(swarmId, { contextId });
+    assert(effort == null || effort === "" || EFFORT_LEVELS.has(effort), `Invalid effort "${effort}".`);
+    const targetName = name || (caller !== "coordinator" ? caller : null);
+    assert(targetName, "name is required for action='config'.");
+    const targets = this._resolveTargets(session, caller, targetName, { allowSelf: caller === targetName });
+    assert(targets.length === 1, "action='config' updates one worker at a time.");
+    const m = targets[0];
+    assert(!m.killed, `Worker @${m.name} is killed.`);
+    assert((m.state !== "working" && !m.retrying) || m.name === caller,
+      `Cannot reconfigure @${m.name} while it is ${m.retrying ? "retrying" : "working"}. Interrupt it first.`);
+
+    const enginesMap = this.getEngines();
+    const prevEngine = m.engine || "codex";
+    const nextEngine = engine !== undefined && engine !== null && engine !== ""
+      ? this._normalizeEngine(engine)
+      : prevEngine;
+    const engineMeta = enginesMap[nextEngine];
+    assert(engineMeta, `Unknown harness "${nextEngine}".`);
+    assert(engineMeta.enabled !== false, `Harness "${nextEngine}" is disabled in Swarm² settings.`);
+    const engineChanged = nextEngine !== prevEngine;
+
+    const nextPure = Boolean(m.pure);
+    assert(!engineChanged || !nextPure, `Pure zero-memory worker @${m.name} cannot switch harness. Spawn a new worker instead.`);
+
+    const nextSandbox = sandbox !== undefined && sandbox !== null && sandbox !== "" ? sandbox : m.sandbox;
+    assert(Object.hasOwn(SANDBOX_RANK, nextSandbox), `Invalid sandbox "${nextSandbox}".`);
+    const nextNetwork = network !== undefined && network !== null
+      ? Boolean(network)
+      : (nextSandbox === "danger-full-access" && m.sandbox !== "danger-full-access"
+          ? true
+          : (nextEngine === "dsh" && nextSandbox !== "danger-full-access" ? false : Boolean(m.network)));
+    if (nextEngine === "dsh" && nextNetwork && nextSandbox !== "danger-full-access") {
+      throw new Error(`DSH does not natively enforce network=true inside sandbox="${nextSandbox}". Use another harness or danger-full-access.`);
+    }
+    if (nextEngine === "codex" && nextPure && nextSandbox === "read-only" && nextNetwork) {
+      throw new Error(`pure=true Codex exec does not support sandbox="read-only" with network=true.`);
+    }
+
+    const nextCollab = nextPure
+      ? false
+      : (collab !== undefined && collab !== null ? Boolean(collab) : Boolean(m.collab));
+    const nextCanSpawn = canSpawn !== undefined && canSpawn !== null ? Boolean(canSpawn) : Boolean(m.canSpawn);
+    if (nextCanSpawn && !engineMeta.capabilities?.canSpawn) {
+      throw new Error(`Harness "${nextEngine}" has canSpawn disabled (enable it in Harness settings or use codex/claude).`);
+    }
+
+    const baseCwd = m.workspace?.actualCwd || session.meta.cwd;
+    const explicitEmptyOwned = Array.isArray(ownedPaths) && ownedPaths.length === 0;
+    const holdsWriteLock = nextSandbox === "workspace-write" || (nextSandbox === "danger-full-access" && !(explicitEmptyOwned || (ownedPaths === undefined && m.sandbox === "danger-full-access" && Array.isArray(m.ownedPaths) && m.ownedPaths.length === 0)));
+    let nextOwnedPaths = [];
+    if (holdsWriteLock) {
+      if (ownedPaths !== undefined && ownedPaths !== null) {
+        nextOwnedPaths = explicitEmptyOwned ? ["*"] : normalizeOwnedPaths(ownedPaths, baseCwd);
+      } else {
+        nextOwnedPaths = Array.isArray(m.ownedPaths) && m.ownedPaths.length > 0 ? [...m.ownedPaths] : ["*"];
+      }
+    }
+
+    const policy = resolveEffectivePolicy(this.dataDir, session.meta.policy || null);
+    enforcePolicy(policy, {
+      engine: nextEngine,
+      sandbox: nextSandbox,
+      network: nextNetwork,
+      ownedPaths: nextOwnedPaths,
+      collab: nextCollab,
+      canSpawn: nextCanSpawn,
+      workspace: m.workspace?.mode === "worktree" ? "worktree" : "shared",
+    }, baseCwd);
+
+    let nextModel = m.model;
+    if (model !== undefined) {
+      nextModel = model ? (nextEngine === "codex" ? this._normModel(model) : String(model).trim()) : null;
+    } else if (engineChanged) {
+      nextModel = engineMeta.defaultModel || null;
+    }
+    const nextEffort = effort !== undefined
+      ? (effort || defaultEffortForEngine(nextEngine))
+      : (engineChanged ? (engineMeta.defaultEffort || defaultEffortForEngine(nextEngine)) : m.effort);
+
+    const nextChannels = channels !== undefined ? channels : m.channels;
+    const toolSurfaceChanged = Boolean(nextCollab !== Boolean(m.collab) || nextCanSpawn !== Boolean(m.canSpawn));
+    const resetThread = engineChanged || (nextEngine === "codex" && toolSurfaceChanged);
+
+    const ws = this._ws(session.swarmId, m.name);
+    const key = workerKey(session.swarmId, m.name);
+    if (resetThread) {
+      if (m.threadId) this.threadIndex.delete(m.threadId);
+      if (prevEngine !== "codex") {
+        try { this._driverFor(prevEngine)?.cleanupWorker?.(key, { sessionDir: session.dir, workerName: m.name }); } catch {}
+      }
+      ws.modelReset = false;
+    } else {
+      ws.modelReset = true;
+    }
+
+    const patch = {
+      engine: nextEngine,
+      backend: backendFor(nextEngine, nextPure),
+      model: nextModel,
+      ...(resetThread ? { threadId: null, resolvedModel: null, forkPending: false } : {}),
+      effort: nextEffort,
+      sandbox: nextSandbox,
+      network: nextNetwork,
+      ownedPaths: nextOwnedPaths,
+      collab: nextCollab,
+      canSpawn: nextCanSpawn,
+      channels: nextChannels,
+      lastError: null,
+    };
+    const updated = this.board.updateMember(session.swarmId, m.name, patch);
+    this.board.appendTranscript(session.swarmId, m.name, {
+      type: "configUpdate",
+      engine: nextEngine,
+      model: nextModel,
+      effort: nextEffort,
+      sandbox: nextSandbox,
+      network: nextNetwork,
+      ownedPaths: nextOwnedPaths,
+      collab: nextCollab,
+      canSpawn: nextCanSpawn,
+      resetThread,
+      reason: reason || null,
+    });
+
+    const trifectaWarning = nextNetwork && nextSandbox !== "read-only" && nextCollab
+      ? "Warning (Lethal Trifecta): worker combines network=true, write access, and collab=true."
+      : null;
+
+    if (m.name !== caller && (resume || (m.lastError && ws.wakeups.size > 0))) {
+      ws.initialPrompt = `[System] Worker config updated (engine=${nextEngine}, model=${nextModel || "default"}/${nextEffort || "medium"}, sandbox=${nextSandbox}, network=${nextNetwork})${reason ? ` (${reason})` : ""}. Resume your unfinished work from where you left off.`;
+      ws.queuedAt = nowIso();
+      this._scheduleWorker(session.swarmId, m.name);
+    }
+
+    return {
+      swarmId: session.swarmId,
+      member: this._enrichMember(session.swarmId, updated),
+      engineChanged,
+      resetThread,
+      ...(trifectaWarning ? { trifectaWarning } : {}),
+    };
+  }
+
   async _interruptActive(swarmId, m) {
     const key = workerKey(swarmId, m.name);
     const ws = this.workers.get(key);
@@ -1079,7 +1643,7 @@ export class SwarmRuntime {
         active.finish({ status: "interrupted", error: null });
       }
     } else {
-      await Promise.resolve(this.dshDriver.interrupt(key)).catch(() => {});
+      await Promise.resolve(this._driverFor(e)?.interrupt?.(key)).catch(() => {});
     }
     return true;
   }
@@ -1120,8 +1684,8 @@ export class SwarmRuntime {
       await this._interruptActive(session.swarmId, m);
       ws?.active?.finish({ status: "interrupted", error: null });
       this.bridge.revokeWorker(session.swarmId, m.name);
-      if ((m.engine || "codex") === "dsh") {
-        try { this.dshDriver.cleanupWorker(key, { sessionDir: session.dir, workerName: m.name }); } catch {}
+      if ((m.engine || "codex") !== "codex") {
+        try { this._driverFor(m.engine)?.cleanupWorker?.(key, { sessionDir: session.dir, workerName: m.name }); } catch {}
       }
       this.slots.release(key);
       if (m.workspace?.mode === "worktree") {
@@ -1376,20 +1940,16 @@ export class SwarmRuntime {
 
       const e = w.engine || "codex";
       const steerText = `[Board update]\n${formatPosts([post])}`;
-      // DSH optimization: coalesce multiple wakeups arriving while DSH is working
-      // into ONE single resumed --session-id turn (preserving replyTo/rootSeq & channel).
-      if (e === "dsh") {
-        const stats = this.slots.stats();
-        const wasBusy = w.state === "working" || stats.active >= stats.max || Boolean(ws.loop);
-        enqueue();
-        (wasBusy ? this._lastRouting?.queued : this._lastRouting?.woken)?.push(w.name);
-      } else if (!w.pure && w.state === "working" && !w.retrying && !ws.modelReset && ws.active?.turnId) {
+      const canSteer = e === "codex" && !w.pure && w.state === "working" && !w.retrying && !ws.modelReset && ws.active?.turnId;
+      // Non-steering CLI harnesses coalesce multiple wakeups arriving while working
+      // into ONE single resumed turn (preserving replyTo/rootSeq & channel).
+      if (canSteer) {
         this._lastRouting?.steered.push(w.name);
         const markRead = () => { if (post.seq > (w.read_seq || 0)) this.board.updateMember(swarmId, w.name, { read_seq: post.seq }); };
         void this.appServer.steerTurn({ threadId: w.threadId, expectedTurnId: ws.active.turnId, text: steerText }).then(markRead, enqueue);
       } else {
         const stats = this.slots.stats();
-        const wasBusy = stats.active >= stats.max || Boolean(ws.loop);
+        const wasBusy = w.state === "working" || stats.active >= stats.max || Boolean(ws.loop);
         enqueue();
         (wasBusy ? this._lastRouting?.queued : this._lastRouting?.woken)?.push(w.name);
       }
@@ -1562,7 +2122,7 @@ export class SwarmRuntime {
             ? await this._runPureCodexTurn(session, liveM, ws, prompt, replyContext)
             : await this._runCodexTurn(session, liveM, ws, prompt, replyContext);
         } else {
-          out = await this._runDshTurn(session, liveM, ws, prompt, replyContext);
+          out = await this._runCliDriverTurn(session, liveM, ws, prompt, replyContext, this._driverFor(e));
         }
         if (out.firstProgressAt && !firstProgressAt) firstProgressAt = out.firstProgressAt;
         commandCount += out.commandCount || 0;
@@ -1667,18 +2227,22 @@ export class SwarmRuntime {
     }
   }
 
-  async _runDshTurn(session, member, ws, text, replyContext) {
+  async _runCliDriverTurn(session, member, ws, text, replyContext, driver) {
     const swarmId = session.swarmId;
     const name = member.name;
+    const engine = member.engine || "dsh";
     const key = workerKey(swarmId, name);
     const cwd = member.workspace?.actualCwd || session.meta.cwd;
     const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
     const enableBridge = Boolean(member.collab && !member.pure);
+    const canSpawn = Boolean(member.canSpawn && !member.pure);
+    const engineMeta = this.getEngines()[engine] || {};
+    const eLabel = engineMeta.label || ENGINE_META[engine]?.label || engine;
 
-    // Zero-bridge fast path: ONLY start bridge & issue token when enableBridge is true.
+    // Zero-bridge fast path: ONLY start bridge & issue token when collab or canSpawn is enabled.
     let bridgeSocketPath = null;
     let bridgeToken = null;
-    if (enableBridge) {
+    if (enableBridge || canSpawn) {
       bridgeSocketPath = await this.bridge.ensureStarted();
       bridgeToken = this.bridge.issueToken(swarmId, name);
     }
@@ -1686,12 +2250,16 @@ export class SwarmRuntime {
     const modelReset = Boolean(ws.modelReset);
     ws.modelReset = false;
 
+    const forkParentMember = member.forkPending && member.forkParent ? session.members[member.forkParent] : null;
+    const forkSession = Boolean(forkParentMember?.threadId);
+    const startThreadId = forkSession ? forkParentMember.threadId : (member.threadId || null);
+
     const active = {
       swarmId,
       name,
-      engine: "dsh",
-      threadId: member.threadId || null,
-      turnId: `dsh-${Date.now()}`,
+      engine,
+      threadId: startThreadId,
+      turnId: `${engine}-${Date.now()}`,
       replyContext,
       postedDuringTurn: false,
       progressItems: 0,
@@ -1714,27 +2282,34 @@ export class SwarmRuntime {
       nextRetryAt: null,
       queueInfo: null,
       turns: (member.turns || 0) + 1,
-      lastActivity: `Starting ${member.pure ? "pure " : ""}DSH...`,
+      lastActivity: `Starting ${member.pure ? "pure " : ""}${eLabel}...`,
+      ...(forkSession ? { forkPending: false } : {}),
     });
 
-    const res = await this.dshDriver.runTurn({
+    const res = await driver.runTurn({
       workerKey: key,
+      swarmId,
       sessionDir: session.dir,
       workerName: name,
       cwd,
       workspace: member.workspace,
       sandbox: member.sandbox,
-      network: member.sandbox === "danger-full-access" ? true : Boolean(member.network),
+      network: Boolean(member.network),
+      ownedPaths: Array.isArray(member.ownedPaths) ? [...member.ownedPaths] : [],
       model: member.model || null,
-      effort: member.effort || defaultEffortForEngine("dsh"),
+      effort: member.effort || defaultEffortForEngine(engine),
       pure: Boolean(member.pure),
       enableBridge,
+      canSpawn,
       prompt: text,
       instructions,
-      threadId: member.threadId || null,
+      threadId: startThreadId,
+      forkSession,
       modelReset,
       bridgeSocketPath,
       bridgeToken,
+      customSpec: engineMeta.customSpec || null,
+      env: engineMeta.env || null,
       signal: ws.abort?.signal,
       onEvent: (ev) => {
         if (ev.type === "threadStarted" && ev.threadId) {
@@ -1789,6 +2364,10 @@ export class SwarmRuntime {
     };
   }
 
+  _runDshTurn(session, member, ws, text, replyContext) {
+    return this._runCliDriverTurn(session, member, ws, text, replyContext, this.drivers.dsh);
+  }
+
   async _runPureCodexTurn(session, member, ws, text, replyContext) {
     const swarmId = session.swarmId;
     const name = member.name;
@@ -1830,7 +2409,7 @@ export class SwarmRuntime {
       codexBin: this.appServer.codexBin,
       cwd,
       sandbox: member.sandbox,
-      network: member.sandbox === "danger-full-access" ? true : Boolean(member.network),
+      network: Boolean(member.network),
       model: member.model || null,
       effort: member.effort || defaultEffortForEngine("codex"),
       prompt: fullPrompt,
@@ -1918,7 +2497,7 @@ export class SwarmRuntime {
       text,
       model: cur.model || null,
       effort: cur.effort || defaultEffortForEngine("codex"),
-      sandboxPolicy: toSandboxPolicy(cur.sandbox, cwd, { network: cur.sandbox === "danger-full-access" ? true : Boolean(cur.network) }),
+      sandboxPolicy: toSandboxPolicy(cur.sandbox, cwd, { network: Boolean(cur.network) }),
     });
     active.turnId = started.turnId;
     if (active.finished || this.closed || this.board.sessions.get(swarmId)?.members[name]?.killed) {
@@ -1995,18 +2574,29 @@ export class SwarmRuntime {
 
   _checkScopeViolations(active, m, changes, now) {
     if (!m || !isWriteSandbox(m.sandbox) || m.workspace?.mode === "worktree") return;
-    if (isWildcardOwned(m.ownedPaths)) return;
     const session = this.board.sessions.get(active.swarmId);
     const repoRoot = m.workspace?.actualCwd || session?.meta?.cwd;
+    const policy = resolveEffectivePolicy(this.dataDir, session?.meta?.policy || null);
+    const protectedPaths = Array.isArray(policy.protectedPaths) ? policy.protectedPaths : [];
+    const checkOwned = !isWildcardOwned(m.ownedPaths);
+    if (!checkOwned && protectedPaths.length === 0) return;
     if (!active.scopeViolationPaths) active.scopeViolationPaths = new Set((m.scopeViolations || []).map((v) => v.path));
     const added = [];
     for (const c of changes) {
       const p = String(c?.path || "").trim();
       if (!p) continue;
-      if (isFileWithinOwnedPaths(p, repoRoot, m.ownedPaths)) continue;
+      const hitProtected = protectedPaths.length > 0 && isFileWithinOwnedPaths(p, repoRoot, protectedPaths);
+      const outsideOwned = checkOwned && !isFileWithinOwnedPaths(p, repoRoot, m.ownedPaths);
+      if (!hitProtected && !outsideOwned) continue;
       if (active.scopeViolationPaths.has(p)) continue;
       active.scopeViolationPaths.add(p);
-      const rec = { path: p, kind: c.kind || "modify", ownedPaths: [...m.ownedPaths], at: now };
+      const rec = {
+        path: p,
+        kind: hitProtected ? "protected" : (c.kind || "modify"),
+        ownedPaths: [...m.ownedPaths],
+        ...(hitProtected ? { protectedPaths: [...protectedPaths] } : {}),
+        at: now,
+      };
       added.push(rec);
       this.board.appendTranscript(active.swarmId, active.name, { type: "scopeViolation", ...rec });
     }
@@ -2015,11 +2605,14 @@ export class SwarmRuntime {
     this.board.updateMember(active.swarmId, active.name, { scopeViolations: nextViolations });
     for (const v of added) {
       try {
+        const msg = v.kind === "protected"
+          ? `@coordinator [scope] worker ${active.name} edited protected path "${v.path}" (protectedPaths: [${protectedPaths.join(", ")}]).`
+          : `@coordinator [scope] worker ${active.name} edited "${v.path}" outside its ownedPaths [${m.ownedPaths.join(", ")}].`;
         this.postMessage(active.swarmId, {
           agent: "monitor",
           channel: "main",
           kind: "system",
-          text: `@coordinator [scope] worker ${active.name} edited "${v.path}" outside its ownedPaths [${m.ownedPaths.join(", ")}].`,
+          text: msg,
         });
       } catch {}
     }
@@ -2070,13 +2663,16 @@ export class SwarmRuntime {
         }
         throw new Error(`Unsupported artifact action "${action}".`);
       }
-      if (tool === "spawn_dsh") {
-        assert(worker.canSpawn === true && (worker.engine || "codex") === "codex",
-          "Permission denied: only Codex workers with canSpawn=true can call spawn_dsh.");
-        if (args.engine !== undefined && normalizeEngine(args.engine) !== "dsh") {
-          throw new Error("spawn_dsh only spawns DSH helpers (engine=\"dsh\").");
+      if (tool === "spawn_helper" || tool === "spawn_dsh") {
+        const wEngine = worker.engine || "codex";
+        const wCaps = this.getEngines()[wEngine]?.capabilities || {};
+        assert(worker.canSpawn === true && wCaps.canSpawn === true,
+          `Permission denied: @${name} (${wEngine}) cannot call ${tool}.`);
+        if (tool === "spawn_dsh" && args.engine !== undefined && this._normalizeEngine(args.engine) !== "dsh") {
+          throw new Error('spawn_dsh only spawns DSH helpers (engine="dsh"). Use spawn_helper to choose another harness.');
         }
-        const r = this.spawnWorkers(swarmId, name, { ...args, engine: "dsh", canSpawn: false });
+        const childEngine = tool === "spawn_dsh" ? "dsh" : (args.engine || undefined);
+        const r = this.spawnWorkers(swarmId, name, { ...args, ...(childEngine ? { engine: childEngine } : {}), canSpawn: false });
         return ok({
           added: r.members.map((m) => ({ name: m.name, engine: m.engine, sandbox: m.sandbox, ownedPaths: m.ownedPaths, collab: m.collab })),
           channel: r.channel,
@@ -2084,8 +2680,10 @@ export class SwarmRuntime {
         });
       }
       if (tool === "manage_helpers") {
-        assert(worker.canSpawn === true && (worker.engine || "codex") === "codex",
-          "Permission denied: only Codex workers with canSpawn=true can call manage_helpers.");
+        const wEngine = worker.engine || "codex";
+        const wCaps = this.getEngines()[wEngine]?.capabilities || {};
+        assert(worker.canSpawn === true && wCaps.canSpawn === true,
+          `Permission denied: @${name} (${wEngine}) cannot call manage_helpers.`);
         const action = args.action || "status";
         if (action === "status") {
           const session = this.board.sessions.get(swarmId);
@@ -2281,7 +2879,7 @@ export class SwarmRuntime {
     await Promise.allSettled([
       this.bridge.close(),
       this.appServer.close(),
-      this.dshDriver.close(),
+      ...Object.values(this.drivers).map((d) => d.close?.()),
     ]);
   }
 }

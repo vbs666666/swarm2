@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ENGINES } from "./engines/index.mjs";
+import { WebDashboardServer } from "./web-server.mjs";
 import {
   getMaxConcurrentConfig,
   getQuotaTierConfig,
@@ -40,7 +40,7 @@ const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "20
 const S = { type: "string" }, B = { type: "boolean" };
 const I = (minimum, maximum) => ({ type: "integer", minimum, ...(maximum ? { maximum } : {}) });
 const QUOTA_TIER = { type: "string", enum: Object.keys(QUOTA_TIERS) };
-const ENGINE_ENUM = { type: "string", enum: [...ENGINES] };
+const ENGINE_DESC = "agy, codex, claude, dsh, gemini, opencode, or custom harness ID";
 const SANDBOX_ENUM = { type: "string", enum: Object.keys(SANDBOX_RANK) };
 const APP_ONLY = { ui: { visibility: ["app"] } };
 const toolDef = (name, description, properties, required, extra) => ({
@@ -50,13 +50,18 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "swarm2_session",
-    "Manage a Swarm² dual-engine (codex, dsh) session: init (create), rename, plan (write outcome-based goal/tasks/threads to plan.json for Overview & Hive graph), status (roster/slots/pathLocks or listAll), models (engine='codex'|'dsh'), discover (installed engines + personal rules status), concurrency (1..64 or reset=true), tier (plus/pro100/pro200/pro500/unlimited), or delete.",
+    `Manage a Swarm² multi-harness (${ENGINE_DESC}) session: init (create), rename, config (update defaults/policy), plan (write outcome-based goal/tasks/threads to plan.json for Overview & Hive graph), status (roster/slots/pathLocks or listAll), models (engine=<id>), discover (installed harnesses + personal rules status), harnesses (get/override/add_custom/delete_custom/auto_detect/remove), policy (get/set global or swarm permission policy), concurrency (1..64 or reset=true), tier (plus/pro100/pro200/pro500/unlimited), or delete.`,
     {
-      action: { type: "string", enum: ["init", "rename", "plan", "status", "models", "discover", "concurrency", "tier", "delete"] },
+      action: { type: "string", enum: ["init", "rename", "config", "plan", "status", "models", "discover", "harnesses", "policy", "concurrency", "tier", "delete"] },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
-      defaultEngine: ENGINE_ENUM, engine: ENGINE_ENUM, defaultModel: S, defaultEffort: S, defaultPure: B,
+      defaultEngine: S, engine: S, defaultModel: S, defaultEffort: S, defaultPure: B,
       tier: S, maxConcurrent: I(1, MAX_CONCURRENT_LIMIT), reset: B,
       planPath: S, listAll: B, all: B,
+      harnessOp: { type: "string", enum: ["get", "override", "add_custom", "delete_custom", "auto_detect", "remove"] },
+      harnessId: S,
+      harness: { type: "object" },
+      policyScope: { type: "string", enum: ["global", "swarm"] },
+      policy: { type: "object" },
       goal: { type: "object", properties: { title: S, line: S } },
       tasks: { type: "object", additionalProperties: S },
       threads: {
@@ -77,10 +82,10 @@ export const TOOLS = [
   ),
   toolDef(
     "swarm2_spawn",
-    `Spawn worker(s) with determinism-based engine routing ('codex' | 'dsh') and orthogonal 4-axis permissions: sandbox ('read-only' | 'workspace-write' | 'danger-full-access'), network (true/false; default false, coerced true for danger-full-access; DSH requires danger-full-access for network=true; Codex pure=false supports read-only+network), ownedPaths (disjoint paths run in parallel in shared workspace; omitted = ['*'] exclusive lock; danger-full-access with explicit [] skips local write lock), collab (true=board+artifact, false=fast standalone/zero-bridge for DSH), canSpawn (Codex-only; grants spawn_dsh & manage_helpers). Optionally pass thread (outcome group title/id to auto-create/update Overview & Hive plan.json, up to 6 threads) and taskSummary (short task label). Default workspace is 'shared' — pass workspace='worktree' ONLY when explicitly requested. Supports single, n copies (1..${MAX_CONCURRENT_LIMIT}), or tasks array.`,
+    `Spawn worker(s) with determinism-based harness routing (${ENGINE_DESC}) and orthogonal 4-axis permissions: sandbox ('read-only' | 'workspace-write' | 'danger-full-access'), network (true/false; default false, defaults to true for danger-full-access and can be explicitly disabled; DSH requires danger-full-access for network=true), ownedPaths (disjoint paths run in parallel in shared workspace; omitted = ['*'] exclusive lock; danger-full-access with explicit [] skips local write lock), collab (true=board+artifact, false=fast standalone), canSpawn (available on spawn-capable harnesses such as codex/claude; grants spawn_helper, spawn_dsh & manage_helpers). Optionally pass thread (outcome group title/id to auto-create/update Overview & Hive plan.json, up to 6 threads) and taskSummary (short task label). Default workspace is 'shared' — pass workspace='worktree' ONLY when explicitly requested. Supports single, n copies (1..${MAX_CONCURRENT_LIMIT}), or tasks array.`,
     {
       swarmId: S, contextId: S, name: S, brief: S, cwd: S,
-      engine: ENGINE_ENUM,
+      engine: S,
       n: I(1, MAX_CONCURRENT_LIMIT),
       tasks: { type: "array", items: S },
       fork: S,
@@ -101,10 +106,12 @@ export const TOOLS = [
   ),
   toolDef(
     "swarm2_worker",
-    "Control worker(s): model (hot-swap model/effort preserving session), interrupt (stop active turn), or kill (permanent termination + cleanup).",
+    "Control worker(s): model (hot-swap model/effort preserving session), config (reconfigure harness/model/effort/sandbox/network/ownedPaths/collab/canSpawn/channels while idle), interrupt (stop active turn), or kill (permanent termination + cleanup).",
     {
-      action: { type: "string", enum: ["model", "interrupt", "kill"] },
-      swarmId: S, contextId: S, name: S, model: S, effort: S, reason: S,
+      action: { type: "string", enum: ["model", "config", "interrupt", "kill"] },
+      swarmId: S, contextId: S, name: S, engine: S, model: S, effort: S,
+      sandbox: SANDBOX_ENUM, network: B, ownedPaths: { type: "array", items: S },
+      collab: B, canSpawn: B, channels: { type: "array", items: S }, resume: B, reason: S,
     },
     ["action", "name"]
   ),
@@ -185,8 +192,8 @@ export const TOOLS = [
   ),
   toolDef(
     "swarm2_dashboard",
-    "Open or refresh the Swarm² native dashboard in Antigravity's side pane. Antigravity automatically binds and isolates each conversation via host conversation ID; pass explicit swarmId or contextId to override. Calling with empty {} shows the current conversation's bound swarm, or an empty unbound view on new conversations.",
-    { swarmId: S, contextId: S, swarmLimit: I(1, 200) }, null,
+    "Open or refresh the Swarm² dashboard. In Antigravity it opens the native side pane isolated per conversation via host conversation ID; in non-Antigravity hosts (Claude Code, Codex CLI, Cursor, Gemini CLI, OpenCode, etc.) or when openWeb=true it starts a local 127.0.0.1 Web UI and returns the URL.",
+    { swarmId: S, contextId: S, swarmLimit: I(1, 200), openWeb: B }, null,
     {
       title: "Swarm²",
       _meta: {
@@ -201,7 +208,33 @@ export const TOOLS = [
   ),
 
   // --- App-Only UI Tools ---
-  toolDef("app_get_state", "Fetch Swarm² dashboard state snapshot (app-only).", { swarmId: S, contextId: S, swarmLimit: I(1, 200) }, null, { _meta: APP_ONLY }),
+  toolDef("app_get_state", "Fetch Swarm² dashboard state snapshot (app-only).", { swarmId: S, contextId: S, swarmLimit: I(1, 200), fallbackLatest: B }, null, { _meta: APP_ONLY }),
+  toolDef("app_init_swarm", "Create a new swarm session from the Web UI (app-only).", {
+    title: S, cwd: S, defaultEngine: S, defaultModel: S, defaultEffort: S, defaultPure: B,
+  }, ["title"], { _meta: APP_ONLY }),
+  toolDef("app_update_swarm_config", "Update swarm default harness/model/effort/pure/policy from the UI (app-only).", {
+    swarmId: { type: "string", minLength: 1 }, title: S, defaultEngine: S, defaultModel: { type: ["string", "null"] },
+    defaultEffort: { type: ["string", "null"] }, defaultPure: B, policy: { type: ["object", "null"] },
+  }, ["swarmId"], { _meta: APP_ONLY }),
+  toolDef("app_spawn_worker", "Spawn a new worker from the UI with harness, model, effort, and 4-axis permissions (app-only).", {
+    swarmId: { type: "string", minLength: 1 }, name: S, brief: S, engine: S, model: S, effort: S,
+    sandbox: SANDBOX_ENUM, network: B, ownedPaths: { type: "array", items: S }, collab: B, canSpawn: B,
+    pure: B, workspace: { type: "string", enum: ["shared", "worktree"] }, channels: { type: "array", items: S },
+    thread: S, taskSummary: S,
+  }, ["swarmId", "name", "brief"], { _meta: APP_ONLY }),
+  toolDef("app_update_worker", "Reconfigure an idle worker's harness, model, effort, sandbox, network, ownedPaths, collab, canSpawn, or channels (app-only).", {
+    swarmId: { type: "string", minLength: 1 }, name: S, engine: S, model: { type: ["string", "null"] },
+    effort: { type: ["string", "null"] }, sandbox: SANDBOX_ENUM, network: B, ownedPaths: { type: "array", items: S },
+    collab: B, canSpawn: B, channels: { type: "array", items: S }, resume: B, reason: S,
+  }, ["swarmId", "name"], { _meta: APP_ONLY }),
+  toolDef("app_get_harnesses", "List built-in and custom harnesses plus cached/discovered models (app-only).", { fresh: B }, null, { _meta: APP_ONLY }),
+  toolDef("app_save_harness", "Update harness override, add/update custom CLI harness, delete custom harness, auto-detect installed CLIs, fetch models for one harness, or remove a registered harness (app-only).", {
+    action: { type: "string", enum: ["override", "add_custom", "delete_custom", "auto_detect", "remove", "fetch_models"] },
+    id: S, patch: { type: "object" }, spec: { type: "object" },
+  }, ["action"], { _meta: APP_ONLY }),
+  toolDef("app_save_policy", "Save global or per-swarm permission policy from the UI (app-only).", {
+    scope: { type: "string", enum: ["global", "swarm"] }, swarmId: S, policy: { type: ["object", "null"] },
+  }, ["scope"], { _meta: APP_ONLY }),
   toolDef("app_read_worker", "Fetch live output, transcript, and optional Git snapshot for one worker (app-only).", { swarmId: S, name: S, includeGit: B }, ["name"], { _meta: APP_ONLY }),
   toolDef("app_read_thread", "Fetch root post, replies, and participants for a sub-topic thread (app-only).", { swarmId: { type: "string", minLength: 1 }, rootSeq: I(1) }, ["swarmId", "rootSeq"], { _meta: APP_ONLY }),
   toolDef("app_read_artifact", "Fetch full content and metadata of one shared artifact (app-only).", { swarmId: { type: "string", minLength: 1 }, id: S, maxChars: I(1) }, ["swarmId", "id"], { _meta: APP_ONLY }),
@@ -230,6 +263,10 @@ export const TOOLS = [
   }, ["svg"], { _meta: APP_ONLY }),
 ];
 
+export const MODEL_TOOLS = TOOLS.filter(
+  (t) => !t._meta?.ui?.visibility?.includes("app") || t._meta?.ui?.visibility?.includes("model")
+);
+
 export function resolveDataDir(explicitDir) {
   return path.resolve(explicitDir || process.env.SWARM2_DATA_DIR || path.join(PLUGIN_ROOT, ".data"));
 }
@@ -243,7 +280,7 @@ function parseDataDirArg(argv) {
 }
 
 let _cachedDashboardHtml = { path: null, mtimeMs: -1, size: -1, text: null };
-function loadDashboardHtml() {
+export function loadDashboardHtml() {
   const htmlPath = process.env.SWARM2_APP_HTML || path.join(PLUGIN_ROOT, "ui", "dist", "dashboard.html");
   if (!fs.existsSync(htmlPath)) throw new Error(`Dashboard HTML not found at ${htmlPath}. Run 'npm run build' in ui/.`);
   const st = fs.statSync(htmlPath);
@@ -286,12 +323,16 @@ function computeUsageSummary(members) {
   };
 }
 
-export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 60 } = {}) {
+export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 60, fallbackLatest = false } = {}) {
   const quotaTier = getQuotaTierConfig(runtime.dataDir);
   const maxConcurrentConfig = getMaxConcurrentConfig(runtime.dataDir, quotaTier);
   const maxConcurrent = maxConcurrentConfig.maxConcurrent;
   const activeSwarmId = runtime.board.getActiveSwarmId();
-  const sel = runtime.board.selectSwarm({ swarmId, contextId });
+  let sel = runtime.board.selectSwarm({ swarmId, contextId });
+  if (fallbackLatest && !sel.session && !sel.requestedSwarmId && !sel.contextId && activeSwarmId) {
+    sel = runtime.board.selectSwarm({ swarmId: activeSwarmId });
+    sel.selectionSource = "latest_web";
+  }
   const session = sel.session;
   const allSwarms = runtime.board.listSwarms();
   const limit = Number.isInteger(swarmLimit) && swarmLimit > 0 ? swarmLimit : 60;
@@ -344,6 +385,8 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
 
     currentSwarm = {
       meta: session.meta,
+      policy: session.meta.policy || null,
+      effectivePolicy: runtime.getPolicy(session.swarmId).effectivePolicy,
       channels: runtime.board.listChannels(session.swarmId),
       members,
       board,
@@ -360,15 +403,19 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
   }
 
   const slots = runtime.slots.stats();
+  const engines = runtime.getEngines();
+  const globalPolicy = runtime.getPolicy().globalPolicy;
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     generatedAt: new Date().toISOString(),
     slots,
     maxConcurrent,
     maxConcurrentConfig,
     quotaTier,
     quotaTiers: listQuotaTiers(),
-    engines: runtime.getEngines(),
+    globalPolicy,
+    engines,
+    harnesses: engines,
     fleet,
     recentAlerts: alerts,
     activeSwarmId,
@@ -383,6 +430,7 @@ export function buildDashboardState(runtime, { swarmId, contextId, swarmLimit = 
     swarms,
     currentSwarm,
     models: runtime.getCachedModels(),
+    fetchedModels: runtime.getFetchedModels(),
   };
 }
 
@@ -426,7 +474,7 @@ function formatCursorRow(m) {
   const engTag = m.role === "coordinator" ? "" : ` engine=${m.engine || "codex"}`;
   const permTags = m.role === "coordinator"
     ? ""
-    : ` ${m.sandbox}${m.ownedPaths?.length ? `(${m.ownedPaths.join(",")})` : ""}${m.network === true && m.sandbox !== "danger-full-access" ? " net" : ""}${m.collab === false ? " no-collab" : ""}${m.canSpawn ? " canSpawn" : ""}${m.pure ? " pure" : ""}`;
+    : ` ${m.sandbox}${m.ownedPaths?.length ? `(${m.ownedPaths.join(",")})` : ""}${m.network === true ? " net" : ""}${m.collab === false ? " no-collab" : ""}${m.canSpawn ? " canSpawn" : ""}${m.pure ? " pure" : ""}`;
   const mdl = `${m.resolvedModel || m.model || "default"}${m.effort ? `/${m.effort}` : ""}`;
   const err = m.lastError ? ` !${m.lastError.code}` : "";
   const viol = m.scopeViolations?.length ? ` !scope(${m.scopeViolations.length})` : "";
@@ -560,10 +608,10 @@ async function handleSessionTool(runtime, args) {
     case "discover": {
       const res = await runtime.discoverEnvironment({ fresh: true });
       const lines = [
-        `Dual-Engine Discovery (${res.readyEngines.length}/${res.engines.length} ready):`,
+        `Harness Discovery (${res.readyEngines.length}/${res.engines.length} ready):`,
         ...res.engines.map((e) => (
           e.available
-            ? `- ${e.id} (${e.label}): ready | defaultModel=${e.defaultModel || "(default)"} | defaultEffort=${e.defaultEffort} | sandbox=${e.sandboxModel}${e.error ? ` | note=${e.error}` : ""}`
+            ? `- ${e.id} (${e.label}): ready${e.enabled === false ? " [disabled]" : ""} | defaultModel=${e.defaultModel || "(default)"} | defaultEffort=${e.defaultEffort} | canSpawn=${Boolean(e.capabilities?.canSpawn)} | sandbox=${e.sandboxModel}${e.error ? ` | note=${e.error}` : ""}`
             : `- ${e.id} (${e.label}): missing`
         )),
         `Personal rules: ${res.rules.path} (${
@@ -575,6 +623,51 @@ async function handleSessionTool(runtime, args) {
         })`,
       ];
       return { text: lines.join("\n"), structuredContent: res };
+    }
+    case "config": {
+      const meta = runtime.updateSwarmConfig(args.swarmId, args);
+      return {
+        text: `Updated swarm ${meta.swarmId}: defaultEngine=${meta.defaultEngine || "codex"} model=${meta.defaultModel || "default"} effort=${meta.defaultEffort || "medium"}`,
+        structuredContent: meta,
+      };
+    }
+    case "harnesses": {
+      const op = args.harnessOp || "get";
+      if (op === "get") {
+        const engines = runtime.getEngines({ fresh: true });
+        return { text: JSON.stringify(engines, null, 2), structuredContent: { engines, models: runtime.getCachedModels() } };
+      }
+      if (op === "override") {
+        const id = args.harnessId || args.engine || args.harness?.id;
+        const res = runtime.updateHarness(id, args.harness || {});
+        return { text: `Updated harness override for "${res.id}".`, structuredContent: res };
+      }
+      if (op === "add_custom") {
+        const res = runtime.addCustomHarness(args.harness || {});
+        return { text: `Saved custom harness "${res.harness.id}".`, structuredContent: res };
+      }
+      if (op === "delete_custom") {
+        const res = runtime.deleteCustomHarness(args.harnessId || args.engine);
+        return { text: `Deleted custom harness "${res.deleted}".`, structuredContent: res };
+      }
+      if (op === "auto_detect") {
+        const res = await runtime.autoDetectHarnesses();
+        return { text: `Detected ${res.detected.length} harness(es), added ${res.added.length}.`, structuredContent: res };
+      }
+      if (op === "remove") {
+        const res = runtime.removeHarness(args.harnessId || args.engine || args.id);
+        return { text: `Removed harness "${res.removed}".`, structuredContent: res };
+      }
+      throw new Error(`Unsupported harnessOp "${op}".`);
+    }
+    case "policy": {
+      if (args.policy !== undefined) {
+        const scope = args.policyScope || (args.swarmId ? "swarm" : "global");
+        const res = runtime.updatePolicy({ scope, swarmId: args.swarmId, contextId: args.contextId, policy: args.policy });
+        return { text: `Updated ${scope} permission policy.`, structuredContent: res };
+      }
+      const res = runtime.getPolicy(args.swarmId, { contextId: args.contextId });
+      return { text: JSON.stringify(res, null, 2), structuredContent: res };
     }
     case "tier": {
       const res = runtime.setTier(args.tier);
@@ -640,7 +733,8 @@ const HOST_BOUND_TOOLS = new Set([
   "swarm2_worktree",
 ]);
 
-export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait = false, hostConversationId = null, hostRootConversationId = null } = {}) {
+export async function executeTool(runtime, name, rawArgs = {}, opts = {}) {
+  const { allowLongWait = false, hostConversationId = null, hostRootConversationId = null } = opts;
   const merged = rawArgs?.options && typeof rawArgs.options === "object" ? { ...rawArgs.options, ...rawArgs } : { ...rawArgs };
   if (typeof merged.tasks === "string") merged.tasks = parseStringList(merged.tasks, true);
   if (typeof merged.channels === "string") merged.channels = parseStringList(merged.channels, false);
@@ -670,7 +764,7 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     args.contextId = boundHostCtx;
   }
 
-  if (["app_post_message", "app_worker_action", "app_delete_swarm", "app_read_thread", "app_read_artifact", "app_create_channel"].includes(name) &&
+  if (["app_post_message", "app_worker_action", "app_delete_swarm", "app_read_thread", "app_read_artifact", "app_create_channel", "app_update_swarm_config", "app_spawn_worker", "app_update_worker"].includes(name) &&
       (typeof args.swarmId !== "string" || !args.swarmId.trim())) {
     throw new Error(`swarmId is required for ${name}.`);
   }
@@ -718,7 +812,7 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     case "swarm2_spawn": {
       const res = runtime.spawnWorkers(args.swarmId, "coordinator", args);
       const rows = res.members.map((m, i) =>
-        `- @${m.name} (#${res.briefSeqs[i]} in #${res.channel}) engine=${m.engine} sandbox=${m.sandbox}${m.network === true && m.sandbox !== "danger-full-access" ? " net=true" : ""}${m.ownedPaths?.length ? ` owned=[${m.ownedPaths.join(",")}]` : ""} collab=${m.collab} canSpawn=${m.canSpawn}${m.pure ? " pure" : ""}${m.workspace?.mode === "worktree" ? ` wt=${m.workspace.branch || "detached"}` : ""}`
+        `- @${m.name} (#${res.briefSeqs[i]} in #${res.channel}) engine=${m.engine} sandbox=${m.sandbox}${m.network === true ? " net=true" : ""}${m.ownedPaths?.length ? ` owned=[${m.ownedPaths.join(",")}]` : ""} collab=${m.collab} canSpawn=${m.canSpawn}${m.pure ? " pure" : ""}${m.workspace?.mode === "worktree" ? ` wt=${m.workspace.branch || "detached"}` : ""}`
       );
       return finishBound({
         text: [
@@ -735,6 +829,17 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       if (args.action === "model") {
         const res = runtime.switchModel(args.swarmId, "coordinator", args);
         return finishBound({ text: `Switched model for [${res.updated.join(", ")}] in ${res.swarmId} -> ${res.model || "default"}${res.effort ? ` (effort=${res.effort})` : ""}`, structuredContent: res });
+      }
+      if (args.action === "config") {
+        const res = runtime.updateWorkerConfig(args.swarmId, "coordinator", args);
+        const m = res.member;
+        return finishBound({
+          text: [
+            `Reconfigured @${m.name} in ${res.swarmId}: engine=${m.engine} model=${m.model || "default"}${m.effort ? `/${m.effort}` : ""} sandbox=${m.sandbox} net=${Boolean(m.network)} collab=${Boolean(m.collab)} canSpawn=${Boolean(m.canSpawn)}${res.resetThread ? " (session reset)" : ""}`,
+            ...(res.trifectaWarning ? [res.trifectaWarning] : []),
+          ].join("\n"),
+          structuredContent: res,
+        });
       }
       if (args.action === "interrupt") {
         const res = await runtime.interruptWorker(args.swarmId, "coordinator", args);
@@ -879,11 +984,29 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
     }
     case "swarm2_dashboard": {
       const effectiveCtx = (!hasExplicitSwarm && !hasExplicitCtx) ? (boundHostCtx || hostCtx || hostRootCtx) : null;
-      const effectiveArgs = effectiveCtx ? { ...args, contextId: effectiveCtx } : args;
+      const effectiveArgs = {
+        ...(effectiveCtx ? { ...args, contextId: effectiveCtx } : args),
+        ...(opts.clientSupportsMcpApps === false && !hasExplicitSwarm && !hasExplicitCtx && !effectiveCtx ? { fallbackLatest: true } : {}),
+      };
       const state = buildDashboardState(runtime, effectiveArgs);
       if (state.currentSwarm?.meta?.swarmId) bindHostContext(state.currentSwarm.meta.swarmId);
       const cur = state.currentSwarm;
       const lines = [formatSlotHeader(state)];
+      let webUrl = null;
+      if (typeof opts.ensureWebUi === "function" && (args.openWeb === true || opts.clientSupportsMcpApps === false)) {
+        try {
+          const info = await opts.ensureWebUi();
+          if (info?.url) {
+            webUrl = cur?.meta?.swarmId
+              ? `${info.url}?swarmId=${encodeURIComponent(cur.meta.swarmId)}`
+              : info.url;
+            state.webUrl = webUrl;
+            lines.push(`Web Dashboard: ${webUrl}`);
+          }
+        } catch (err) {
+          lines.push(`Web Dashboard unavailable: ${err?.message || String(err)}`);
+        }
+      }
       if (cur) {
         const live = cur.members.filter((m) => !m.killed && m.role !== "coordinator");
         lines.push(`Active: "${cur.meta.title}" (${cur.meta.swarmId}) | head=#${cur.board.at(-1)?.seq || 0} | live=${live.length}`, ...live.map(formatCursorRow));
@@ -905,6 +1028,73 @@ export async function executeTool(runtime, name, rawArgs = {}, { allowLongWait =
       const effectiveArgs = effectiveCtx ? { ...args, contextId: effectiveCtx } : args;
       const state = buildDashboardState(runtime, effectiveArgs);
       return { text: `State (${state.slots.active}/${state.slots.max} slots)`, structuredContent: state };
+    }
+    case "app_init_swarm": {
+      const meta = runtime.setTitle({
+        title: args.title,
+        cwd: args.cwd || process.cwd(),
+        defaultEngine: args.defaultEngine,
+        defaultModel: args.defaultModel,
+        defaultEffort: args.defaultEffort,
+        defaultPure: args.defaultPure,
+        newSwarm: true,
+      });
+      return { text: `Created swarm "${meta.title}" (${meta.swarmId})`, structuredContent: meta };
+    }
+    case "app_update_swarm_config": {
+      const meta = runtime.updateSwarmConfig(args.swarmId, args);
+      return { text: `Updated swarm "${meta.title}" (${meta.swarmId})`, structuredContent: meta };
+    }
+    case "app_spawn_worker": {
+      const res = runtime.spawnWorkers(args.swarmId, "coordinator", args);
+      return {
+        text: `Spawned ${res.members.length} worker(s) in ${res.swarmId}${res.trifectaWarning ? ` (${res.trifectaWarning})` : ""}`,
+        structuredContent: res,
+      };
+    }
+    case "app_update_worker": {
+      const res = runtime.updateWorkerConfig(args.swarmId, "coordinator", args);
+      return {
+        text: `Updated @${res.member.name}${res.resetThread ? " (session reset)" : ""}`,
+        structuredContent: res,
+      };
+    }
+    case "app_get_harnesses": {
+      const engines = runtime.getEngines({ fresh: Boolean(args.fresh) });
+      const models = runtime.getCachedModels();
+      const fetchedModels = runtime.getFetchedModels();
+      return { text: `Loaded ${Object.keys(engines).length} harness(es)`, structuredContent: { engines, harnesses: engines, models, fetchedModels } };
+    }
+    case "app_save_harness": {
+      if (args.action === "override") {
+        const res = runtime.updateHarness(args.id, args.patch || {});
+        return { text: `Saved harness "${res.id}"`, structuredContent: { ...res, models: runtime.getCachedModels(), fetchedModels: runtime.getFetchedModels() } };
+      }
+      if (args.action === "add_custom") {
+        const res = runtime.addCustomHarness(args.spec || {});
+        return { text: `Saved custom harness "${res.harness.id}"`, structuredContent: { ...res, models: runtime.getCachedModels(), fetchedModels: runtime.getFetchedModels() } };
+      }
+      if (args.action === "delete_custom") {
+        const res = runtime.deleteCustomHarness(args.id);
+        return { text: `Deleted custom harness "${res.deleted}"`, structuredContent: { ...res, models: runtime.getCachedModels(), fetchedModels: runtime.getFetchedModels() } };
+      }
+      if (args.action === "auto_detect") {
+        const res = await runtime.autoDetectHarnesses();
+        return { text: `Detected ${res.detected.length} harness(es), added ${res.added.length}`, structuredContent: { ...res, models: runtime.getCachedModels(), fetchedModels: runtime.getFetchedModels() } };
+      }
+      if (args.action === "fetch_models") {
+        const res = await runtime.fetchModelsForHarness(args.id);
+        return { text: `Fetched ${res.catalog.length} model(s) for "${res.id}"`, structuredContent: res };
+      }
+      if (args.action === "remove") {
+        const res = runtime.removeHarness(args.id);
+        return { text: `Removed harness "${res.removed}"`, structuredContent: { ...res, models: runtime.getCachedModels(), fetchedModels: runtime.getFetchedModels() } };
+      }
+      throw new Error(`Unsupported app_save_harness action "${args.action}".`);
+    }
+    case "app_save_policy": {
+      const res = runtime.updatePolicy({ scope: args.scope || "global", swarmId: args.swarmId || null, policy: args.policy });
+      return { text: `Saved ${args.scope || "global"} policy`, structuredContent: res };
     }
     case "app_read_worker": {
       const detail = buildWorkerDetail(runtime, { swarmId: args.swarmId, name: args.name, includeGit: args.includeGit });
@@ -1096,6 +1286,21 @@ async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
 export function startMcpServer(dataDir) {
   const runtime = new SwarmRuntime(dataDir);
   let useContentLength = false, buf = Buffer.alloc(0), pending = 0, stdinEnded = false, closing = false;
+  let clientSupportsMcpApps = null;
+  let webServer = null;
+
+  const ensureWebUi = async () => {
+    if (!webServer) {
+      webServer = new WebDashboardServer({
+        runtime,
+        executeTool: executeToolTracked,
+        loadDashboardHtml,
+        port: Number.parseInt(process.env.SWARM2_WEB_PORT || "0", 10) || 0,
+        dataDir: runtime.dataDir,
+      });
+    }
+    return webServer.ensureStarted();
+  };
 
   const send = (obj) => {
     const json = JSON.stringify(obj);
@@ -1106,7 +1311,10 @@ export function startMcpServer(dataDir) {
     closing = true;
     const force = setTimeout(() => process.exit(0), 500);
     force.unref?.();
-    await runtime.close().catch(() => {});
+    await Promise.allSettled([
+      webServer?.close?.(),
+      runtime.close(),
+    ]);
     if (immediate) return process.exit(0);
     process.stdout.end(() => process.exit(0));
   };
@@ -1118,6 +1326,9 @@ export function startMcpServer(dataDir) {
     try {
       if (method === "initialize") {
         const ver = PROTOCOL_VERSIONS.has(params?.protocolVersion) ? params.protocolVersion : "2025-03-26";
+        const clientName = String(params?.clientInfo?.name || "");
+        const hasUiExt = Boolean(params?.capabilities?.extensions?.["io.modelcontextprotocol/ui"]);
+        clientSupportsMcpApps = hasUiExt || /antigravity/i.test(clientName);
         return send({ jsonrpc: "2.0", id, result: { protocolVersion: ver, capabilities: { tools: {}, resources: {} }, serverInfo: { name: SERVER_NAME, version: SERVER_VERSION } } });
       }
       if (method === "ping") return send({ jsonrpc: "2.0", id, result: {} });
@@ -1128,7 +1339,10 @@ export function startMcpServer(dataDir) {
         if (params?.uri !== APP_URI) return send({ jsonrpc: "2.0", id, error: { code: -32002, message: `Resource not found: ${params?.uri}` } });
         return send({ jsonrpc: "2.0", id, result: { contents: [{ uri: APP_URI, mimeType: APP_MIME_TYPE, text: loadDashboardHtml(), _meta: { ui: { prefersBorder: false } } }] } });
       }
-      if (method === "tools/list") return send({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+      if (method === "tools/list") {
+        const tools = clientSupportsMcpApps === false ? MODEL_TOOLS : TOOLS;
+        return send({ jsonrpc: "2.0", id, result: { tools } });
+      }
       if (method === "tools/call") {
         try {
           const rawMeta = (params?._meta && typeof params._meta === "object")
@@ -1139,7 +1353,13 @@ export function startMcpServer(dataDir) {
           const hostConversationId = extractHostConversationId(rawMeta);
           const hostRootConversationId = extractHostRootConversationId(rawMeta);
           const hostMetaKeys = rawMeta ? Object.keys(rawMeta) : [];
-          const raw = await executeToolTracked(runtime, params?.name, params?.arguments || {}, { hostConversationId, hostRootConversationId, hostMetaKeys });
+          const raw = await executeToolTracked(runtime, params?.name, params?.arguments || {}, {
+            hostConversationId,
+            hostRootConversationId,
+            hostMetaKeys,
+            clientSupportsMcpApps,
+            ensureWebUi,
+          });
           const result = { content: [{ type: "text", text: typeof raw === "string" ? raw : raw.text }], isError: false };
           if (raw && typeof raw === "object" && raw.structuredContent !== undefined) result.structuredContent = raw.structuredContent;
           return send({ jsonrpc: "2.0", id, result });
