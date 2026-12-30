@@ -28,7 +28,7 @@ node bin/swarm2.mjs install codex --scope user
 node bin/swarm2.mjs install cursor --scope project --cwd /abs/repo/path
 ```
 
-支持的目标：`claude`、`codex`、`cursor`、`windsurf`、`gemini`、`opencode`、`antigravity`、`all`。Codex 会保留原有 `config.toml` 注释和其他 server；支持技能目录的客户端会一并复制 `skills/swarm2/SKILL.md`。
+支持的目标：`claude`、`codex`、`cursor`、`windsurf`、`gemini`、`opencode`、`antigravity`、`all`。Codex 会保留原有 `config.toml` 注释和其他 server；支持技能目录的客户端会一并软链 `skills/swarm2/SKILL.md`（不支持软链时回退复制）。
 
 检查安装和本机 CLI 情况：
 
@@ -64,6 +64,16 @@ node bin/swarm2.mjs ui --no-open  # 只打印地址
 
 非 Antigravity 客户端调用 `swarm2_dashboard` 时，也会自动启动本地看板并在返回值里附上 `webUrl`。
 
+### 4. 更新
+
+使用 `swarm2` 工具或 CLI（`ui`、`doctor`、`cli`）时，会在后台检查更新（每 6 小时最多一次）。只有 git 工作区干净且可 fast-forward 时才拉取，不写任何客户端钩子。
+
+手动更新：
+
+```bash
+node bin/swarm2.mjs update
+```
+
 ## 主要能力
 
 - **Subagent 管理**：只展示本机已安装的内置 CLI 和你添加的自定义 CLI。可以在设置面板 `Subagent` 标签页配置启用/禁用、模型、推理强度、默认权限、联网/看板协作/派发子任务开关以及自定义 CLI。
@@ -75,6 +85,7 @@ node bin/swarm2.mjs ui --no-open  # 只打印地址
 ## 常用环境变量
 
 - `SWARM2_DATA_DIR`：指定数据目录（默认 `<repo>/.data`）。
+- `SWARM2_AUTO_UPDATE`：设为 `0` 时关闭使用时的后台自动更新检查。
 - `SWARM2_RULES_FILE`：指定个人规则文件（默认 `rules/AGENTS.local.md`）。
 - `SWARM2_WEB_PORT`：固定本地网页看板端口（默认随机空闲端口）。
 - `SWARM2_EXPORT_DIR`：指定 SVG 导出目录（默认 `~/Downloads`）。

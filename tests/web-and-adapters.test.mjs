@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { maybeTriggerAutoUpdate, runUpdate } from "../server/auto-update.mjs";
 import { AppServerClient } from "../server/engines/codex-driver.mjs";
 import { installHost, removeTomlMcpSection, uninstallHost, upsertTomlMcpSection } from "../server/host-adapters.mjs";
 import { executeTool, loadDashboardHtml } from "../server/mcp-server.mjs";
@@ -127,8 +128,12 @@ test("2. Host adapters install/uninstall cleanly across Claude, Codex TOML, Curs
   assert.ok(removed.text.includes("[mcp_servers.other]"));
   assert.ok(!removed.text.includes("[mcp_servers.swarm2]"));
 
-  // Claude skill copied
-  assert.ok(fs.existsSync(path.join(home, ".claude", "skills", "swarm2", "SKILL.md")));
+  // Claude skill linked (or copied on Windows)
+  const claudeSkill = path.join(home, ".claude", "skills", "swarm2", "SKILL.md");
+  assert.ok(fs.existsSync(claudeSkill));
+  if (process.platform !== "win32") {
+    assert.ok(fs.lstatSync(claudeSkill).isSymbolicLink(), "SKILL.md should be symlinked on POSIX");
+  }
 
   // OpenCode uses mcp.servers.swarm2 with command array
   const oc = JSON.parse(fs.readFileSync(path.join(home, ".config", "opencode", "opencode.json"), "utf8"));
@@ -191,4 +196,115 @@ test("3. MCP tools/list exposes only 12 swarm2_* tools to non-Antigravity hosts 
   const agTools = await listToolsForClient(dataDir, { name: "Antigravity", version: "1.0.0" });
   assert.ok(agTools.length > 12);
   assert.ok(agTools.some((tool) => tool.name.startsWith("app_")));
+});
+
+test("4. Auto-update fast-forwards clean git repos, skips dirty/non-git repos, and throttles on-use background checks", async (t) => {
+  const dir = makeTempDir(t, "swarm2-upd-");
+  const dataDir = path.join(dir, "data");
+  const nonGit = path.join(dir, "plain");
+  fs.mkdirSync(nonGit, { recursive: true });
+
+  assert.deepEqual(await runUpdate(nonGit, { dataDir }), { status: "skipped", reason: "not-git" });
+  assert.deepEqual(maybeTriggerAutoUpdate({ repoDir: nonGit, dataDir, env: { ...process.env, SWARM2_AUTO_UPDATE: "1" } }), {
+    triggered: false,
+    reason: "not-git",
+  });
+
+  const git = (cwd, args) => execFileSync("git", ["-C", cwd, "-c", "user.name=test", "-c", "user.email=test@example.com", ...args], { stdio: "pipe" });
+  const remote = path.join(dir, "remote.git");
+  const clone1 = path.join(dir, "clone1");
+  const clone2 = path.join(dir, "clone2");
+  fs.mkdirSync(remote, { recursive: true });
+  git(remote, ["init", "--bare", "-b", "main"]);
+  execFileSync("git", ["clone", remote, clone1], { stdio: "pipe" });
+  git(clone1, ["checkout", "-B", "main"]);
+  fs.writeFileSync(path.join(clone1, "a.txt"), "v1\n", "utf8");
+  git(clone1, ["add", "a.txt"]);
+  git(clone1, ["commit", "-m", "v1"]);
+  git(clone1, ["push", "-u", "origin", "main"]);
+
+  execFileSync("git", ["clone", remote, clone2], { stdio: "pipe" });
+  fs.writeFileSync(path.join(clone2, "b.txt"), "v2\n", "utf8");
+  git(clone2, ["add", "b.txt"]);
+  git(clone2, ["commit", "-m", "v2"]);
+  git(clone2, ["push", "origin", "main"]);
+
+  // Tracked modification -> skipped (dirty)
+  fs.writeFileSync(path.join(clone1, "a.txt"), "dirty\n", "utf8");
+  const dirtyRes = await runUpdate(clone1, { dataDir });
+  assert.equal(dirtyRes.status, "skipped");
+  assert.equal(dirtyRes.reason, "dirty");
+
+  // Restore tracked file + keep untracked local file -> fast-forward succeeds
+  fs.writeFileSync(path.join(clone1, "a.txt"), "v1\n", "utf8");
+  fs.mkdirSync(path.join(clone1, ".data"), { recursive: true });
+  fs.writeFileSync(path.join(clone1, ".data", "local.json"), "{}\n", "utf8");
+  const updRes = await runUpdate(clone1, { dataDir });
+  assert.equal(updRes.status, "updated");
+  assert.notEqual(updRes.before, updRes.after);
+  assert.equal(fs.readFileSync(path.join(clone1, "b.txt"), "utf8"), "v2\n");
+
+  // Second run -> up-to-date
+  const sameRes = await runUpdate(clone1, { dataDir });
+  assert.equal(sameRes.status, "up-to-date");
+
+  // Push commit 3 and test on-use background auto-update + throttle
+  fs.writeFileSync(path.join(clone2, "c.txt"), "v3\n", "utf8");
+  git(clone2, ["add", "c.txt"]);
+  git(clone2, ["commit", "-m", "v3"]);
+  git(clone2, ["push", "origin", "main"]);
+
+  const bgDataDir = path.join(dir, "bg-data");
+  assert.deepEqual(
+    maybeTriggerAutoUpdate({ repoDir: clone1, dataDir: bgDataDir }),
+    { triggered: false, reason: "test-env" }
+  );
+  assert.deepEqual(
+    maybeTriggerAutoUpdate({ repoDir: clone1, dataDir: bgDataDir, env: { ...process.env, SWARM2_AUTO_UPDATE: "0" } }),
+    { triggered: false, reason: "disabled" }
+  );
+
+  const busyDataDir = path.join(dir, "busy-data");
+  fs.mkdirSync(busyDataDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(busyDataDir, ".slots.json"),
+    JSON.stringify({ schemaVersion: 1, slots: { "sw-1:w": { pid: process.pid } } }),
+    "utf8"
+  );
+  assert.deepEqual(
+    maybeTriggerAutoUpdate({ repoDir: clone1, dataDir: busyDataDir, env: { ...process.env, SWARM2_AUTO_UPDATE: "1" } }),
+    { triggered: false, reason: "busy" }
+  );
+  assert.equal(fs.existsSync(path.join(busyDataDir, ".update-check")), false, "busy skip must not write stamp");
+  assert.deepEqual(await runUpdate(clone1, { dataDir: busyDataDir, skipIfBusy: true }), { status: "skipped", reason: "busy" });
+
+  // Dead PID in .slots.json must not block updates
+  fs.writeFileSync(
+    path.join(busyDataDir, ".slots.json"),
+    JSON.stringify({ schemaVersion: 1, slots: { "sw-1:dead": { pid: 99999999 } } }),
+    "utf8"
+  );
+  const deadSlotRes = await runUpdate(clone1, { dataDir: busyDataDir, skipIfBusy: true });
+  assert.notEqual(deadSlotRes.reason, "busy");
+  assert.equal(deadSlotRes.status, "updated");
+
+  // Push commit 4 and test background auto-update + throttle
+  fs.writeFileSync(path.join(clone2, "d.txt"), "v4\n", "utf8");
+  git(clone2, ["add", "d.txt"]);
+  git(clone2, ["commit", "-m", "v4"]);
+  git(clone2, ["push", "origin", "main"]);
+
+  const firstBg = maybeTriggerAutoUpdate({ repoDir: clone1, dataDir: bgDataDir, env: { ...process.env, SWARM2_AUTO_UPDATE: "1" } });
+  assert.equal(firstBg.triggered, true);
+
+  const secondBg = maybeTriggerAutoUpdate({ repoDir: clone1, dataDir: bgDataDir, env: { ...process.env, SWARM2_AUTO_UPDATE: "1" } });
+  assert.deepEqual(secondBg, { triggered: false, reason: "throttled" });
+
+  const dPath = path.join(clone1, "d.txt");
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && !fs.existsSync(dPath)) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(fs.existsSync(dPath), "background auto-update should pull commit 4");
+  assert.equal(fs.readFileSync(dPath, "utf8"), "v4\n");
 });

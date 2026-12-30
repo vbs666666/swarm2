@@ -30,7 +30,12 @@ function copySkillFile(pluginRoot, destPath, dryRun) {
   if (!fs.existsSync(src)) return null;
   if (!dryRun) {
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
-    fs.copyFileSync(src, destPath);
+    try { fs.rmSync(destPath, { force: true }); } catch {}
+    try {
+      fs.symlinkSync(src, destPath);
+    } catch {
+      fs.copyFileSync(src, destPath);
+    }
   }
   return destPath;
 }

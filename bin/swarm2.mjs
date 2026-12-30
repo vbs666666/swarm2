@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { maybeTriggerAutoUpdate, runUpdate } from "../server/auto-update.mjs";
 import { detectHosts, installHost, printHostConfig, uninstallHost } from "../server/host-adapters.mjs";
 import { executeTool, loadDashboardHtml, resolveDataDir, startMcpServer } from "../server/mcp-server.mjs";
 import { SwarmRuntime } from "../server/runtime.mjs";
@@ -46,6 +47,7 @@ Usage:
   swarm2 print-config [claude|codex|cursor|windsurf|gemini|opencode]
                                                 Print MCP config snippet
   swarm2 doctor [--data-dir <dir>]              Inspect installed harnesses & host integrations
+  swarm2 update [--quiet] [--data-dir <dir>]    Fast-forward Swarm² from git origin
   swarm2 cli <tool> [<json>] [--data-dir <dir>] Run a Swarm² tool directly`);
 }
 
@@ -91,7 +93,22 @@ async function main() {
     return;
   }
 
+  if (sub === "update") {
+    const quiet = hasFlag(rest, "--quiet");
+    const res = await runUpdate(PLUGIN_ROOT, { dataDir });
+    if (res.status === "error") {
+      if (!quiet) console.error(`Update failed: ${res.error}`);
+      process.exitCode = 1;
+    } else if (!quiet) {
+      if (res.status === "updated") console.log(`Updated Swarm² (${res.branch}: ${res.before} -> ${res.after})`);
+      else if (res.status === "up-to-date") console.log(`Swarm² is up to date (${res.branch}: ${res.after})`);
+      else console.log(`Skipped update (${res.reason})`);
+    }
+    return;
+  }
+
   if (sub === "doctor") {
+    maybeTriggerAutoUpdate({ repoDir: PLUGIN_ROOT, dataDir });
     const rt = new SwarmRuntime(dataDir, { cliMode: true });
     try {
       const env = await rt.discoverEnvironment({ fresh: true });
@@ -114,6 +131,7 @@ async function main() {
   }
 
   if (sub === "ui") {
+    maybeTriggerAutoUpdate({ repoDir: PLUGIN_ROOT, dataDir });
     const standalone = hasFlag(rest, "--standalone");
     const noOpen = hasFlag(rest, "--no-open");
     const portRaw = getFlag(rest, "--port");
