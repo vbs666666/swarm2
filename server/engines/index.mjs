@@ -13,7 +13,7 @@ export const ENGINE_META = Object.freeze({
     envBin: "AGY_BIN",
     defaultEffort: "medium",
     sandboxModel: "cli-mode",
-    capabilities: Object.freeze({ collab: true, canSpawn: true, fork: false, resume: true, steer: false, readOnlyNetwork: true, streaming: true }),
+    capabilities: Object.freeze({ collab: true, canSpawn: false, fork: false, resume: true, steer: false, readOnlyNetwork: true, streaming: true }),
   },
   codex: {
     id: "codex",
@@ -207,7 +207,7 @@ export function upsertHarnessOverride(dataDir, id, patch = {}) {
       cur.hiddenModels = normalizeStringArray(cur.hiddenModels).filter((s) => s !== add);
     }
   }
-  if (patch.canSpawn !== undefined) cur.canSpawn = key === "dsh" ? false : Boolean(patch.canSpawn);
+  if (patch.canSpawn !== undefined) cur.canSpawn = (key === "dsh" || key === "agy") ? false : Boolean(patch.canSpawn);
   if (patch.defaultSandbox !== undefined) {
     const sb = patch.defaultSandbox ? String(patch.defaultSandbox).trim() : null;
     if (sb && !SANDBOX_MODES.has(sb)) throw new Error(`Invalid defaultSandbox "${patch.defaultSandbox}".`);
@@ -219,6 +219,7 @@ export function upsertHarnessOverride(dataDir, id, patch = {}) {
   if (patch.defaultCollab !== undefined) {
     cur.defaultCollab = patch.defaultCollab === null ? null : Boolean(patch.defaultCollab);
   }
+  if (key === "agy") cur.canSpawn = false;
   if (key === "dsh") {
     cur.canSpawn = false;
     if (cur.defaultSandbox && cur.defaultSandbox !== "danger-full-access" && cur.defaultNetwork === true) {
@@ -440,7 +441,7 @@ export function detectEngines(overrides = {}, { dataDir = null } = {}) {
       defaultNetwork: ov.defaultNetwork !== undefined ? ov.defaultNetwork : null,
       defaultCollab: ov.defaultCollab !== undefined ? ov.defaultCollab : null,
       sandboxModel: meta.sandboxModel,
-      capabilities: { ...meta.capabilities, ...(ov.canSpawn !== undefined ? { canSpawn: id === "dsh" ? false : Boolean(ov.canSpawn) } : {}) },
+      capabilities: { ...meta.capabilities, ...(ov.canSpawn !== undefined ? { canSpawn: (id === "dsh" || id === "agy") ? false : Boolean(ov.canSpawn) } : {}) },
       env: normalizeEnvMap(ov.env),
     };
   }

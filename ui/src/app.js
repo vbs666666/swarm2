@@ -8,8 +8,8 @@ const POLL_MS = 2800;
 
 const AGENT_RULE_PRESETS = {
   agy: `## Antigravity CLI (agy)
-- 分工：复杂推理、跨模块编码、多模型切换任务，或作为主力带队拆分子任务。
-- 权限：调研与复核用 read-only；常规改动用 workspace-write + 明确 ownedPaths；需要拆活时开 canSpawn: true；agy 无独立 CLI 禁网参数，需严格断网的任务改派其他 Agent。`,
+- 分工：复杂推理、跨模块编码、多模型切换任务。
+- 权限：调研与复核用 read-only；常规改动用 workspace-write + 明确 ownedPaths；不支持 canSpawn（无单进程 MCP 注入参数）；不需要上网时关 network: false（通过 --settings permissions.deny 拦截网页/URL 工具）。`,
   codex: `## Codex (codex)
 - 分工：复杂编码、跨模块重构、疑难排错、关键改动后的 diff 复核，或作为主力带队拆活。
 - 权限：调研与复核用 read-only（pure: false 下可按需开 network: true）；写代码用 workspace-write + 互不重叠的 ownedPaths；需要拆活时开 canSpawn: true。`,
@@ -742,7 +742,7 @@ function handleSwMenuSelect(key, value) {
     state.spawnDraft.sandbox = nextSandbox;
     state.spawnDraft.network = (value === "dsh" && nextSandbox !== "danger-full-access") ? false : defNet;
     state.spawnDraft.collab = defCollab;
-    state.spawnDraft.canSpawn = Boolean(pol.defaultCanSpawn && em.capabilities?.canSpawn && value !== "dsh");
+    state.spawnDraft.canSpawn = Boolean(pol.defaultCanSpawn && em.capabilities?.canSpawn && value !== "dsh" && value !== "agy");
     renderSpawnModal(true);
     return;
   }
@@ -4367,7 +4367,7 @@ function renderDrawerSubagentsPane(force = false) {
         const draft = state.harnessDrafts?.[e.id] || {};
         const enabled = e.enabled !== false;
         const canRoNet = e.id !== "dsh" && e.capabilities?.readOnlyNetwork !== false;
-        const allowCanSpawn = e.id !== "dsh";
+        const allowCanSpawn = e.id !== "dsh" && e.id !== "agy";
         const curCanSpawn = allowCanSpawn && (draft.canSpawn !== undefined ? Boolean(draft.canSpawn) : Boolean(e.capabilities?.canSpawn));
         const curModel = draft.defaultModel !== undefined ? draft.defaultModel : (e.defaultModel || "");
         const efforts = getEffortsForModel(e.id, curModel);
@@ -4506,7 +4506,7 @@ function openSpawnModal() {
     network: (defEngine === "dsh" && defSandbox !== "danger-full-access") ? false : defNet,
     ownedPathsText: "",
     collab: defCollab,
-    canSpawn: Boolean(pol.defaultCanSpawn && em.capabilities?.canSpawn && defEngine !== "dsh"),
+    canSpawn: Boolean(pol.defaultCanSpawn && em.capabilities?.canSpawn && defEngine !== "dsh" && defEngine !== "agy"),
     pure: Boolean(state.swarm.meta?.defaultPure),
     workspace: pol.defaultWorkspace || "shared",
   };
@@ -5238,7 +5238,7 @@ document.addEventListener("click", (e) => {
     const defaultCollab = draft.defaultCollab !== undefined ? Boolean(draft.defaultCollab) : baseCollab;
     const binEl = card.querySelector("[data-hf=\"bin\"]");
     const patch = {
-      ...(id !== "dsh" ? { canSpawn: draft.canSpawn !== undefined ? Boolean(draft.canSpawn) : Boolean(em.capabilities?.canSpawn) } : {}),
+      ...((id !== "dsh" && id !== "agy") ? { canSpawn: draft.canSpawn !== undefined ? Boolean(draft.canSpawn) : Boolean(em.capabilities?.canSpawn) } : {}),
       ...(binEl ? { bin: binEl.value?.trim() || null } : {}),
       defaultModel,
       ...(defaultModel ? { addModel: defaultModel } : {}),

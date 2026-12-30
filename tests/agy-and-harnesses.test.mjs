@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { AgyDriver, buildAgyArgs, parseAgyModelsOutput, resolveAgyModelTarget } from "../server/engines/agy-driver.mjs";
+import { AgyDriver, buildAgyArgs, buildAgySettings, parseAgyModelsOutput, resolveAgyModelTarget } from "../server/engines/agy-driver.mjs";
 import { ClaudeDriver } from "../server/engines/claude-driver.mjs";
 import { DshDriver, readHeadlessProfileInfo, resolveDshEffortForModel } from "../server/engines/dsh-driver.mjs";
 import { GeminiDriver } from "../server/engines/gemini-driver.mjs";
@@ -71,22 +71,50 @@ test("1. agy driver: aliases, buildAgyArgs flags, models parsing & error fallbac
   assert.deepEqual(parsed.find((m) => m.slug === "gemini-pro-orchestrator").reasoningLevels, []);
 
   assert.deepEqual(resolveAgyModelTarget("gemini-4-neon", "xhigh", parsed), { modelSlug: "gemini-4-neon-xhigh", passEffort: false, effort: null });
-  const groupedArgs = buildAgyArgs({ sandbox: "read-only", model: "gemini-4-neon", effort: "xhigh", cachedModels: parsed, resumeSessionId: "conv-1", settingsPath: "/tmp/s.json" });
-  assert.deepEqual(groupedArgs, ["-p", "--output-format", "stream-json", "--model", "gemini-4-neon-xhigh", "--conversation", "conv-1", "--mode", "plan", "--sandbox", "--settings", "/tmp/s.json"]);
+  // Models without variantSlugs (or orchestrator models even when uncached) must NEVER pass --effort
+  assert.deepEqual(resolveAgyModelTarget("gemini-pro-orchestrator", "medium", parsed), { modelSlug: "gemini-pro-orchestrator", passEffort: false, effort: null });
+  assert.deepEqual(resolveAgyModelTarget("gemini-pro-orchestrator-neon", "medium", []), { modelSlug: "gemini-pro-orchestrator-neon", passEffort: false, effort: null });
 
-  // Already-suffixed slug stays untouched without conflicting --effort
-  const roArgs = buildAgyArgs({ sandbox: "read-only", model: "gemini-4-neon-high", effort: "high", resumeSessionId: "conv-1", settingsPath: "/tmp/s.json" });
-  assert.deepEqual(roArgs, ["-p", "--output-format", "stream-json", "--model", "gemini-4-neon-high", "--conversation", "conv-1", "--mode", "plan", "--sandbox", "--settings", "/tmp/s.json"]);
+  const netDeny = ["read_url(*)", "execute_url(*)", "download_url(*)"];
+  const roDenyJson = JSON.stringify({ toolPermission: "proceed-in-sandbox", permissions: { deny: ["write_file(*)", ...netDeny] } });
+  const roNetJson = JSON.stringify({ toolPermission: "proceed-in-sandbox", permissions: { deny: ["write_file(*)"] } });
+  const denyJson = JSON.stringify({ permissions: { deny: netDeny } });
+
+  const groupedArgs = buildAgyArgs({ sandbox: "read-only", network: false, model: "gemini-4-neon", effort: "xhigh", cachedModels: parsed, resumeSessionId: "conv-1" });
+  assert.deepEqual(groupedArgs, ["--input-format", "stream-json", "--output-format", "stream-json", "--model", "gemini-4-neon-xhigh", "--conversation", "conv-1", "--sandbox", "--settings", roDenyJson]);
+  assert.ok(!groupedArgs.includes("-p"));
+  assert.ok(!groupedArgs.includes("plan"), "read-only must not pass --mode plan");
+
+  // Already-suffixed slug stays untouched without conflicting --effort; network=true keeps write_file(*) deny only
+  const roArgs = buildAgyArgs({ sandbox: "read-only", network: true, model: "gemini-4-neon-high", effort: "high", resumeSessionId: "conv-1" });
+  assert.deepEqual(roArgs, ["--input-format", "stream-json", "--output-format", "stream-json", "--model", "gemini-4-neon-high", "--conversation", "conv-1", "--sandbox", "--settings", roNetJson]);
 
   // Model without variant suffix keeps --effort
-  const noSuffixArgs = buildAgyArgs({ sandbox: "read-only", model: "custom-agy", effort: "high" });
-  assert.deepEqual(noSuffixArgs, ["-p", "--output-format", "stream-json", "--model", "custom-agy", "--effort", "high", "--mode", "plan", "--sandbox"]);
+  const noSuffixArgs = buildAgyArgs({ sandbox: "read-only", network: false, model: "custom-agy", effort: "high" });
+  assert.deepEqual(noSuffixArgs, ["--input-format", "stream-json", "--output-format", "stream-json", "--model", "custom-agy", "--effort", "high", "--sandbox", "--settings", roDenyJson]);
 
-  const wwPureArgs = buildAgyArgs({ sandbox: "workspace-write", effort: "ultra", pure: true, resumeSessionId: "conv-2" });
-  assert.deepEqual(wwPureArgs, ["-p", "--output-format", "stream-json", "--effort", "max", "--disable-slash-commands", "--mode", "accept-edits", "--sandbox"]);
+  const wwDir = makeTempDir(t, "swarm2-agy-ww-");
+  const realWwDir = fs.realpathSync(wwDir);
+  const wwPureArgs = buildAgyArgs({ sandbox: "workspace-write", network: false, cwd: wwDir, ownedPaths: ["src"], effort: "ultra", pure: true, resumeSessionId: "conv-2" });
+  const wwExpected = JSON.stringify({
+    toolPermission: "proceed-in-sandbox",
+    permissions: {
+      allow: [`read_file(${realWwDir})`, `write_file(${path.join(realWwDir, "src")})`],
+      deny: netDeny,
+    },
+  });
+  assert.deepEqual(wwPureArgs, ["--input-format", "stream-json", "--output-format", "stream-json", "--effort", "max", "--disable-slash-commands", "--mode", "accept-edits", "--sandbox", "--settings", wwExpected]);
 
-  const fullArgs = buildAgyArgs({ sandbox: "danger-full-access", effort: "none" });
-  assert.deepEqual(fullArgs, ["-p", "--output-format", "stream-json", "--effort", "none", "--dangerously-skip-permissions"]);
+  const fullArgs = buildAgyArgs({ sandbox: "danger-full-access", network: true, effort: "none" });
+  assert.deepEqual(fullArgs, ["--input-format", "stream-json", "--output-format", "stream-json", "--effort", "none", "--dangerously-skip-permissions"]);
+
+  const fullNoNetArgs = buildAgyArgs({ sandbox: "danger-full-access", network: false, effort: "low" });
+  assert.deepEqual(fullNoNetArgs, ["--input-format", "stream-json", "--output-format", "stream-json", "--effort", "low", "--dangerously-skip-permissions", "--settings", denyJson]);
+  assert.equal(buildAgySettings({ sandbox: "danger-full-access", network: true }), null);
+  assert.equal(buildAgySettings({ sandbox: "workspace-write", network: true, cwd: wwDir }), JSON.stringify({
+    toolPermission: "proceed-in-sandbox",
+    permissions: { allow: [`read_file(${realWwDir})`, `write_file(${realWwDir})`] },
+  }));
 
   // Verify factual efforts across Claude, DSH, Gemini, and OpenCode
   const clModels = new ClaudeDriver().listModels().models;
@@ -123,7 +151,7 @@ test("1. agy driver: aliases, buildAgyArgs flags, models parsing & error fallbac
   assert.deepEqual(await drvErr.refreshModels(), []);
 });
 
-test("2. agy driver runTurn: bridge MCP, spawn_helper, resume, scopeViolations", async (t) => {
+test("2. agy driver runTurn: real stream-json protocol, usage, scopeViolations, resume, and canSpawn disabled", async (t) => {
   const dir = makeTempDir(t);
   const dataDir = path.join(dir, "data");
   const workDir = path.join(dir, "repo");
@@ -136,19 +164,19 @@ test("2. agy driver runTurn: bridge MCP, spawn_helper, resume, scopeViolations",
   const rt = new SwarmRuntime(dataDir, {
     appServer: new AppServerClient({ codexBin: MOCK_APP_SERVER }),
     agyBin: makeWrapper(binDir, "agy-mock", MOCK_AGY),
-    dshBin: makeWrapper(binDir, "dsh-mock", MOCK_DSH),
   });
   t.after(async () => { await rt.close(); });
 
   const meta = rt.setTitle({ title: "Agy RunTurn", cwd: workDir, contextId: "ctx-agy" });
   const sid = meta.swarmId;
-  const helperSpec = JSON.stringify({
-    name: "agy-sub",
-    engine: "dsh",
-    sandbox: "workspace-write",
-    ownedPaths: ["src/a.js"],
-    brief: "sub [[REPLY:sub ok]]",
-  });
+
+  // agy has no per-worker MCP server injection flag, so canSpawn:true must be rejected
+  assert.throws(() => rt.spawnWorkers(sid, "coordinator", {
+    name: "agy-bad-spawn",
+    engine: "agy",
+    canSpawn: true,
+    brief: "should fail",
+  }), /canSpawn/i);
 
   rt.spawnWorkers(sid, "coordinator", {
     name: "agy-lead",
@@ -156,32 +184,38 @@ test("2. agy driver runTurn: bridge MCP, spawn_helper, resume, scopeViolations",
     model: "gemini-4-neon-high",
     effort: "high",
     sandbox: "workspace-write",
+    network: false,
     ownedPaths: ["src"],
     collab: true,
-    canSpawn: true,
-    brief: `Lead [[EDIT:outside/x.js=oops]] [[SPAWN_HELPER:${helperSpec}]] [[REPLY:agy ok]]`,
+    brief: "Lead [[EDIT:outside/x.js=oops]] [[REPLY:agy ok]]",
   });
 
   await waitFor(() => {
     const ms = rt.board.resolveSwarm(sid).members;
-    return ms["agy-lead"]?.turns >= 1 && ms["agy-lead"].state === "waiting" && ms["agy-sub"]?.turns >= 1 && ms["agy-sub"].state === "waiting";
+    return ms["agy-lead"]?.turns >= 1 && ms["agy-lead"].state === "waiting";
   });
 
   const s = rt.board.resolveSwarm(sid);
   assert.equal(s.members["agy-lead"].engine, "agy");
   assert.equal(s.members["agy-lead"].resolvedModel, "gemini-4-neon-high");
-  assert.ok(s.members["agy-lead"].scopeViolations.length >= 1, "agy edit_file outside ownedPaths records scopeViolation");
-  assert.equal(s.members["agy-sub"].addedBy, "agy-lead");
+  assert.equal(s.members["agy-lead"].usage?.reasoningOutputTokens, 18);
+  assert.equal(s.members["agy-lead"].usage?.cachedInputTokens, 60);
+  assert.ok(s.members["agy-lead"].scopeViolations.length >= 1, "agy replace_file_content outside ownedPaths records scopeViolation");
+  assert.ok(rt.readBoard(sid, { since: 0 }).messages.some((m) => m.agent === "agy-lead" && m.text.includes("agy ok")), "final answer auto-posted to board");
 
   // Follow-up resumes via --conversation
   rt.postMessage(sid, { agent: "coordinator", text: "@agy-lead followup [[REPLY:resumed ok]]" });
   await waitFor(() => s.members["agy-lead"].turns >= 2 && s.members["agy-lead"].state === "waiting");
 
   const logs = fs.readFileSync(agyLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const realWork = fs.realpathSync(workDir);
   assert.equal(logs[0].mode, "accept-edits");
   assert.equal(logs[0].hasSandbox, true);
-  assert.equal(logs[0].mcpEnv.SWARM2_CAN_SPAWN, "1");
+  assert.equal(logs[0].settings?.toolPermission, "proceed-in-sandbox");
+  assert.deepEqual(logs[0].settings?.permissions?.allow, [`read_file(${realWork})`, `write_file(${path.join(realWork, "src")})`]);
+  assert.deepEqual(logs[0].settings?.permissions?.deny, ["read_url(*)", "execute_url(*)", "download_url(*)"]);
   assert.equal(logs[1].resumeId, logs[0].sessionId);
+  assert.ok(!logs[0].argv.includes("-p"));
 });
 
 test("3. harnesses.json schemaVersion 2: empty initial registered:[], auto_detect, remove, and model deletion/re-add", async (t) => {

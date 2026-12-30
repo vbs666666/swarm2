@@ -7,8 +7,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const BRIDGE_MCP_PATH = path.resolve(__dirname, "..", "bridge-mcp.mjs");
 const BRIDGE_PREFIXES = ["mcp__swarm2__", "mcp__swarm__"];
 const DEFAULT_EFFORTS = ["low", "medium", "high"];
-const CMD_RE = /^(run_shell_command|bash|shell|pwsh)$/i;
-const EDIT_RE = /^(edit|write|multi_?edit|notebookedit|replace|edit_file|write_file|patch|apply_patch)$/i;
+const CMD_RE = /^(run_command|run_shell_command|bash|shell|pwsh)$/i;
+const EDIT_RE = /^(edit|write|multi_?edit|notebookedit|replace|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|sed_file|patch|apply_patch)$/i;
 
 export function stripBridgePrefix(name) {
   const s = String(name || "");
@@ -55,9 +55,9 @@ export function resolveWorktreeGitDirs(workspace, sandbox) {
 export function accumulateUsage(prev, raw) {
   if (!raw || typeof raw !== "object") return prev;
   const inputTokens = Number(raw.input_tokens || raw.inputTokens || raw.prompt_tokens || raw.input || 0);
-  const cachedInputTokens = Number(raw.cache_read_input_tokens || raw.cachedInputTokens || raw.cached_tokens || raw.cached || raw.cache?.read || 0);
+  const cachedInputTokens = Number(raw.cache_read_input_tokens || raw.cache_read_tokens || raw.cachedInputTokens || raw.cached_tokens || raw.cached || raw.cache?.read || 0);
   const outputTokens = Number(raw.output_tokens || raw.outputTokens || raw.response_tokens || raw.output || 0);
-  const reasoningOutputTokens = Number(raw.reasoning_tokens || raw.reasoningOutputTokens || raw.reasoning || 0);
+  const reasoningOutputTokens = Number(raw.reasoning_tokens || raw.thinking_tokens || raw.reasoningOutputTokens || raw.reasoning || 0);
   const totalTokens = Number(raw.total_tokens || raw.totalTokens || (inputTokens + outputTokens));
   if (!prev) return { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens };
   return {
@@ -95,9 +95,9 @@ export function emitToolEvent(emit, { phase, name, input = {}, output = "", isEr
   const args = input && typeof input === "object" ? input : {};
   const done = phase === "completed";
   if (CMD_RE.test(tname)) {
-    emit({ type: "item", phase, item: { type: "commandExecution", command: String(args.command || args.cmd || ""), ...(done ? { status: isError ? "failed" : "completed", exitCode: isError ? 1 : 0, aggregatedOutput: output } : {}) } });
+    emit({ type: "item", phase, item: { type: "commandExecution", command: String(args.command || args.cmd || args.CommandLine || ""), ...(done ? { status: isError ? "failed" : "completed", exitCode: isError ? 1 : 0, aggregatedOutput: output } : {}) } });
   } else if (EDIT_RE.test(tname)) {
-    const fp = args.filePath || args.file_path || args.path || args.notebook_path || args.absolute_path || "";
+    const fp = args.filePath || args.file_path || args.path || args.notebook_path || args.absolute_path || args.Path || args.TargetFile || args.AbsolutePath || "";
     emit({ type: "item", phase, item: { type: "fileChange", status: done ? (isError ? "failed" : "completed") : "in_progress", changes: fp ? [{ path: fp, kind: tname.toLowerCase(), diff: done ? output.slice(0, 2000) : "" }] : [] } });
   } else {
     const { stripped, tool } = stripBridgePrefix(tname);
@@ -113,6 +113,8 @@ export function createStreamJsonHandler({ prefix, sessionId = null, model = null
     getAnswer() { return this.finalAnswer || this.lastAssistantText; },
   };
   const toolCalls = new Map();
+  const agyTextByStep = new Map();
+  const agyStartedTools = new Set();
   let idx = 0;
   const emit = (ev) => { try { onEvent?.(ev); } catch {} };
   if (state.resolvedModel) emit({ type: "resolvedModel", model: state.resolvedModel });
@@ -142,6 +144,75 @@ export function createStreamJsonHandler({ prefix, sessionId = null, model = null
     if (!trimmed) return;
     let msg;
     try { msg = JSON.parse(trimmed); } catch { return; }
+
+    // Antigravity CLI (`agy`) stream-json uses { event: "init" | "step_update" | "result", ... }
+    if (msg.event === "init") {
+      const init = msg.init || {};
+      return noteSession({ conversation_id: msg.conversation_id || init.conversation_id, model: init.model || msg.model }, true);
+    }
+    if (msg.event === "step_update") {
+      const su = msg.step_update || {};
+      noteSession(su);
+      if (su.step_type === "agent_response") {
+        const sIdx = su.step_index ?? idx;
+        if (typeof su.text_delta === "string" && su.text_delta) {
+          const prev = agyTextByStep.get(sIdx) || "";
+          agyTextByStep.set(sIdx, prev + su.text_delta);
+          state.lastAssistantText = prev + su.text_delta;
+          emit({ type: "delta", itemId: `${prefix}-s-${sIdx}`, delta: su.text_delta });
+        }
+        if (su.state === "DONE") {
+          const full = agyTextByStep.get(sIdx) || "";
+          if (full.trim()) emit({ type: "item", phase: "completed", item: { type: "agentMessage", text: full, phase: "commentary" } });
+        }
+        if (su.usage && typeof su.usage === "object") {
+          state.usage = accumulateUsage(state.usage, su.usage);
+          emit({ type: "usage", usage: state.usage });
+        }
+      } else if (su.step_type === "tool") {
+        const stepKey = `${prefix}-step-${su.step_index ?? toolCalls.size + 1}`;
+        const info = su.tool_info || {};
+        const tName = su.tool_name || info.name || "";
+        const tParams = info.parameters || {};
+        if (su.state === "ACTIVE" && !agyStartedTools.has(stepKey)) {
+          agyStartedTools.add(stepKey);
+          startTool(stepKey, tName, tParams);
+        } else if (su.state === "DONE" || su.state === "ERROR") {
+          if (!agyStartedTools.has(stepKey)) {
+            agyStartedTools.add(stepKey);
+            startTool(stepKey, tName, tParams);
+          }
+          const isErr = su.state === "ERROR" || Boolean(info.error);
+          const out = isErr
+            ? String(info.error?.message || info.error || "")
+            : formatToolOutput(info.output ?? info.result ?? "");
+          endTool(stepKey, out, isErr);
+        }
+      }
+      return;
+    }
+    if (msg.event === "result") {
+      const r = msg.result || {};
+      noteSession(r);
+      state.sawResult = true;
+      if (r.usage && typeof r.usage === "object") {
+        state.usage = accumulateUsage(null, r.usage);
+        emit({ type: "usage", usage: state.usage });
+      }
+      const text = typeof r.response === "string" ? r.response : "";
+      if (text.trim()) {
+        state.finalAnswer = text;
+        if (text.trim() !== state.lastAssistantText.trim()) emit({ type: "item", phase: "completed", item: { type: "agentMessage", text, phase: "final_answer" } });
+      }
+      if ((r.status && r.status !== "SUCCESS") || r.error) {
+        state.resultError = { message: String(r.error?.message || r.error || text || `${prefix} turn failed (${r.status || "error"})`), code: r.status || r.error?.code || `${prefix}_error` };
+      } else if (!text.trim() && Array.isArray(r.denied_actions) && r.denied_actions.length > 0) {
+        const names = r.denied_actions.map((a) => a?.display_name || a?.action || String(a)).join(", ");
+        state.resultError = { message: `${prefix} produced no output because headless mode auto-denied permission(s): ${names}`, code: "permission_denied" };
+      }
+      return;
+    }
+
     if ((msg.type === "system" && msg.subtype === "init") || msg.type === "init") return noteSession(msg, true);
     noteSession(msg);
 

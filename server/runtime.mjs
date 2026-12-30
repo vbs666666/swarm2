@@ -284,7 +284,7 @@ function buildWorkerInstructions(session, m, opts = {}) {
     ? `Manual Git worktree: ${m.workspace.actualCwd} (branch: ${m.workspace.branch || "detached"}, base: ${(m.workspace.baseCommit || "").slice(0, 8)}).`
     : `Shared workspace: ${m.workspace?.actualCwd || session.meta.cwd} | ${scopeText}.`;
 
-  if (m.pure || !m.collab) {
+  if (m.pure || !m.collab || engine === "agy") {
     const toolNote = (engine === "codex" || m.canSpawn)
       ? `Tools: \`artifact\` (put/get/list)${m.canSpawn ? ", `spawn_helper`, `spawn_dsh` (delegate helpers within your sandbox/network/ownedPaths), `manage_helpers` (status/interrupt/kill)" : ""}. No board bridge.`
       : "No board bridge (fast standalone execution). Your final answer will be returned directly (and auto-spilled to an artifact if large).";
@@ -2234,8 +2234,8 @@ export class SwarmRuntime {
     const key = workerKey(swarmId, name);
     const cwd = member.workspace?.actualCwd || session.meta.cwd;
     const instructions = buildWorkerInstructions(session, member, { rulesFile: this.rulesFile });
-    const enableBridge = Boolean(member.collab && !member.pure);
-    const canSpawn = Boolean(member.canSpawn && !member.pure);
+    const enableBridge = Boolean(member.collab && !member.pure && engine !== "agy");
+    const canSpawn = Boolean(member.canSpawn && !member.pure && engine !== "agy");
     const engineMeta = this.getEngines()[engine] || {};
     const eLabel = engineMeta.label || ENGINE_META[engine]?.label || engine;
 

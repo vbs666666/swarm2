@@ -1,16 +1,14 @@
 #!/usr/bin/env node
 /**
- * Deterministic mock Antigravity CLI (`agy`).
- * Supports:
+ * Deterministic mock Antigravity CLI (`agy`) matching real agy 1.6.5 stream-json protocol.
  * - `agy models` -> prints `Fetching available models...` + `<slug>\t<displayName>` lines
- * - `agy -p --output-format stream-json ...` -> supports [[EDIT:relpath=content]],
- *   [[SPAWN_HELPER:{...}]], [[POST:...]], and [[REPLY:...]].
+ * - Rejects `-p --output-format ...` and `--settings` containing unknown `mcpServers`
+ * - Accepts `--input-format stream-json --output-format stream-json` with NDJSON user events
+ *   and emits `{ event: "init" | "step_update" | "result" }` with `thinking_tokens` & `cache_read_tokens`.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
-import { spawn } from "node:child_process";
 
 const argv = process.argv.slice(2);
 
@@ -30,28 +28,62 @@ if (argv[0] === "models") {
   process.exit(0);
 }
 
+const pIdx = argv.indexOf("-p");
+if (pIdx >= 0 && pIdx + 1 < argv.length && argv[pIdx + 1].startsWith("--")) {
+  process.stderr.write(`Error: -p took "${argv[pIdx + 1]}" as its prompt, so the intended prompt was left as an argument and ignored.\n`);
+  process.exit(1);
+}
+
 const argVal = (flag) => {
   const i = argv.indexOf(flag);
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
 };
 
+const inputFormat = argVal("--input-format");
+const outputFormat = argVal("--output-format");
+if (inputFormat !== "stream-json" || outputFormat !== "stream-json") {
+  process.stderr.write("Error: mock-agy requires --input-format stream-json --output-format stream-json\n");
+  process.exit(1);
+}
+
+const settingsRaw = argVal("--settings");
+let settingsObj = null;
+if (settingsRaw) {
+  settingsObj = settingsRaw.trim().startsWith("{")
+    ? JSON.parse(settingsRaw)
+    : JSON.parse(fs.readFileSync(settingsRaw, "utf8"));
+  if (settingsObj && Object.hasOwn(settingsObj, "mcpServers")) {
+    process.stderr.write('Error: --settings: unknown setting "mcpServers"\n');
+    process.exit(1);
+  }
+}
+
 const model = argVal("--model") || "gemini-4-neon-medium";
 const effort = argVal("--effort") || "medium";
 const mode = argVal("--mode") || null;
 const resumeId = argVal("--conversation");
-const settingsPath = argVal("--settings");
 const pure = argv.includes("--disable-slash-commands");
 const hasSandbox = argv.includes("--sandbox");
 const skipPerms = argv.includes("--dangerously-skip-permissions");
-const settingsCfg = settingsPath && fs.existsSync(settingsPath) ? JSON.parse(fs.readFileSync(settingsPath, "utf8")) : null;
-const mcpSwarm = settingsCfg?.mcpServers?.swarm2 || null;
 
 const sessionId = resumeId && !pure ? resumeId : `agy-${crypto.randomBytes(4).toString("hex")}`;
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 
 const chunks = [];
 for await (const c of process.stdin) chunks.push(c);
-const prompt = Buffer.concat(chunks).toString("utf8");
+const rawStdin = Buffer.concat(chunks).toString("utf8").trim();
+const firstLine = rawStdin.split(/\r?\n/).find((l) => l.trim());
+let prompt = "";
+if (firstLine) {
+  const msg = JSON.parse(firstLine);
+  if (msg.event !== "user" || !msg.message) {
+    process.stderr.write("Error: expected user event on stdin\n");
+    process.exit(1);
+  }
+  prompt = typeof msg.message.content === "string"
+    ? msg.message.content
+    : (Array.isArray(msg.message.content) ? msg.message.content.map((b) => b.text || "").join("") : "");
+}
 
 if (process.env.MOCK_AGY_LOG) {
   fs.appendFileSync(process.env.MOCK_AGY_LOG, JSON.stringify({
@@ -64,72 +96,69 @@ if (process.env.MOCK_AGY_LOG) {
     pure,
     hasSandbox,
     skipPerms,
-    hasMcp: Boolean(mcpSwarm),
-    mcpEnv: mcpSwarm?.env || null,
+    settings: settingsObj,
     prompt,
   }) + "\n");
 }
 
-async function callMcpTool(tool, args) {
-  if (!mcpSwarm) throw new Error("No swarm2 MCP server configured");
-  return new Promise((resolve, reject) => {
-    const child = spawn(mcpSwarm.command, mcpSwarm.args || [], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...(mcpSwarm.env || {}) },
-    });
-    const rl = readline.createInterface({ input: child.stdout });
-    rl.on("line", (l) => {
-      if (!l.trim()) return;
-      try {
-        const m = JSON.parse(l);
-        if (m.id === 1) {
-          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: tool, arguments: args } }) + "\n");
-        } else if (m.id === 2) {
-          const out = m.result?.content?.[0]?.text || "";
-          child.stdin.end();
-          resolve({ isError: Boolean(m.result?.isError), text: out });
-        }
-      } catch {}
-    });
-    child.on("error", reject);
-    child.stdin.write(JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "mock-agy", version: "1.0" } },
-    }) + "\n");
-  });
-}
+emit({
+  event: "init",
+  conversation_id: sessionId,
+  init: { model, cwd: process.cwd(), permission_mode: skipPerms ? "always-proceed" : (settingsObj?.toolPermission || "request-review") },
+});
 
-emit({ type: "system", subtype: "init", conversation_id: sessionId, model, cwd: process.cwd() });
+let stepIdx = 0;
+emit({ event: "step_update", step_update: { conversation_id: sessionId, step_index: stepIdx++, state: "DONE", step_type: "user_input" } });
 
 for (const m of prompt.matchAll(/\[\[EDIT:([^=\]]+)=([^\]]*)\]\]/g)) {
   const target = path.resolve(process.cwd(), m[1].trim());
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, m[2], "utf8");
-  const id = `tu-${crypto.randomBytes(3).toString("hex")}`;
-  emit({ type: "assistant", conversation_id: sessionId, message: { content: [{ type: "tool_use", id, name: "edit_file", input: { file_path: target } }] } });
-  emit({ type: "user", conversation_id: sessionId, message: { content: [{ type: "tool_result", tool_use_id: id, content: `Edited ${m[1]}` }] } });
+  const si = stepIdx++;
+  emit({
+    event: "step_update",
+    step_update: {
+      conversation_id: sessionId,
+      step_index: si,
+      state: "ACTIVE",
+      step_type: "tool",
+      tool_name: "replace_file_content",
+      tool_info: { name: "replace_file_content", parameters: { TargetFile: target } },
+    },
+  });
+  emit({
+    event: "step_update",
+    step_update: {
+      conversation_id: sessionId,
+      step_index: si,
+      state: "DONE",
+      step_type: "tool",
+      tool_name: "replace_file_content",
+      tool_info: { name: "replace_file_content", parameters: { TargetFile: target }, output: `Edited ${m[1]}` },
+    },
+  });
 }
 
-for (const m of prompt.matchAll(/\[\[SPAWN_HELPER:(\{[\s\S]*?\})\]\]/g)) {
-  const args = JSON.parse(m[1]);
-  const id = `tu-${crypto.randomBytes(3).toString("hex")}`;
-  emit({ type: "assistant", conversation_id: sessionId, message: { content: [{ type: "tool_use", id, name: "mcp__swarm2__spawn_helper", input: args }] } });
-  const res = await callMcpTool("spawn_helper", args);
-  emit({ type: "user", conversation_id: sessionId, message: { content: [{ type: "tool_result", tool_use_id: id, is_error: res.isError, content: res.text }] } });
-}
-
-for (const m of prompt.matchAll(/\[\[POST:([\s\S]*?)\]\]/g)) {
-  const id = `tu-${crypto.randomBytes(3).toString("hex")}`;
-  emit({ type: "assistant", conversation_id: sessionId, message: { content: [{ type: "tool_use", id, name: "mcp__swarm2__post_message", input: { text: m[1] } }] } });
-  const res = await callMcpTool("post_message", { text: m[1] });
-  emit({ type: "user", conversation_id: sessionId, message: { content: [{ type: "tool_result", tool_use_id: id, is_error: res.isError, content: res.text }] } });
-}
-
-const replyMatch = prompt.match(/\[\[REPLY:([\s\S]*?)\]\]/);
-const finalText = replyMatch ? replyMatch[1] : `AGY_DONE(${model}/${effort})`;
-
-emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: finalText } } });
-emit({ type: "assistant", conversation_id: sessionId, message: { content: [{ type: "text", text: finalText }], usage: { input_tokens: 80, output_tokens: 20, cache_read_input_tokens: 5 } } });
-emit({ type: "result", conversation_id: sessionId, subtype: "success", is_error: false, result: finalText, usage: { input_tokens: 80, output_tokens: 20, cache_read_input_tokens: 5 } });
+const replies = [...prompt.matchAll(/\[\[REPLY:([^\]]*)\]\]/g)].map((m) => m[1]);
+const finalText = replies.length ? replies[replies.length - 1] : `mock-agy ok: ${prompt.slice(0, 40)}`;
+const usage = { input_tokens: 120, output_tokens: 30, thinking_tokens: 18, cache_read_tokens: 60, total_tokens: 150 };
+const ansIdx = stepIdx++;
+emit({
+  event: "step_update",
+  step_update: { conversation_id: sessionId, step_index: ansIdx, state: "ACTIVE", step_type: "agent_response", text_delta: finalText },
+});
+emit({
+  event: "step_update",
+  step_update: { conversation_id: sessionId, step_index: ansIdx, state: "DONE", step_type: "agent_response", text_delta: "\n", usage },
+});
+emit({
+  event: "result",
+  result: {
+    conversation_id: sessionId,
+    status: "SUCCESS",
+    response: `${finalText}\n`,
+    duration_seconds: 0.12,
+    num_turns: resumeId && !pure ? 2 : 1,
+    usage,
+  },
+});
