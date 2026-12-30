@@ -2079,28 +2079,15 @@ function updatePlaybackControls() {
     b.classList.toggle("active", b.dataset.gmode === state.graphMode);
   });
 
-  // Switch between 1-row Hive bar and 2-row Mentions bar (matching Screenshot 5)
   const isMentions = state.graphMode === "mentions";
   const hideEffective = state.mentionsHideInactive !== null
     ? Boolean(state.mentionsHideInactive)
     : Boolean(state.mentionsLastStats && state.mentionsLastStats.total > 20 && state.mentionsLastStats.shown < state.mentionsLastStats.total);
-  $("toggle-hide-inactive")?.classList.toggle("hidden", !isMentions);
   $("toggle-hide-inactive")?.setAttribute("aria-checked", String(hideEffective));
   $("graph-mentions-subrow")?.classList.toggle("hidden", !isMentions);
   $("toggle-expand-all")?.setAttribute("aria-checked", String(Boolean(state.mentionsExpandAll)));
   $("legend-hive")?.classList.toggle("hidden", isMentions);
   $("legend-mentions")?.classList.toggle("hidden", !isMentions);
-
-  const optsEl = $("graph-mentions-opts");
-  const exportBtn = $("btn-export-svg");
-  const targetHost = isMentions ? $("graph-mentions-subrow") : $("graph-hive-opts");
-  if (optsEl && targetHost && optsEl.parentElement !== targetHost) {
-    if (isMentions && exportBtn && exportBtn.parentElement === targetHost) targetHost.insertBefore(optsEl, exportBtn);
-    else targetHost.appendChild(optsEl);
-  }
-  if (exportBtn && targetHost && exportBtn.parentElement !== targetHost) {
-    targetHost.appendChild(exportBtn);
-  }
   const paceWrap = $("pb-pacing-wrap");
   if (paceWrap) {
     setHtml(paceWrap, swSelectHtml({
@@ -3326,39 +3313,92 @@ function renderProgressHex(cx, cy, r) {
   return `<path d="${d}" fill="none" stroke="var(--hex-stroke)" stroke-width="1.5" stroke-linejoin="round"/>`;
 }
 
-function wrapHexTitle(title, maxChars = 15, maxLines = 2) {
-  const clean = String(title || "").trim();
-  if (clean.length <= maxChars) return [clean];
-  const words = clean.split(/\s+/);
-  const lines = [];
-  let cur = "";
-  for (const w of words) {
-    const next = cur ? `${cur} ${w}` : w;
-    if (next.length <= maxChars) {
-      cur = next;
+let _hexMeasureCtx = null;
+
+function estimateHexTextPx(str, fontSize = 12) {
+  let w = 0;
+  for (const ch of String(str || "")) {
+    const cp = ch.codePointAt(0) || 0;
+    if (cp >= 0x1f000) w += fontSize * 1.1;
+    else if (cp >= 0x2e80) w += fontSize * 1.0;
+    else if (/[A-Z]/.test(ch)) w += fontSize * 0.68;
+    else if (/[\s.,:;!|()[\]{}'"`/\\ilI1-]/.test(ch)) w += fontSize * 0.36;
+    else w += fontSize * 0.58;
+  }
+  return w;
+}
+
+function measureHexTextPx(str, fontSize = 12) {
+  const s = String(str || "");
+  if (!s) return 0;
+  const est = estimateHexTextPx(s, fontSize);
+  try {
+    if (!_hexMeasureCtx && typeof document !== "undefined") {
+      const c = document.createElement("canvas");
+      _hexMeasureCtx = c.getContext ? c.getContext("2d") : null;
+    }
+    if (_hexMeasureCtx) {
+      _hexMeasureCtx.font = `650 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
+      return Math.max(_hexMeasureCtx.measureText(s).width, est * 0.94);
+    }
+  } catch {}
+  return est;
+}
+
+function hexSafeTextWidth(dy, R = 114, fontSize = 12, padX = 12) {
+  const H = (Math.sqrt(3) / 2) * R;
+  const dyTop = dy - fontSize * 0.85;
+  return Math.max(40, R * (2 - Math.abs(dyTop) / H) - padX * 2);
+}
+
+function truncateHexLinePx(str, maxPx, fontSize = 12) {
+  const chars = [...String(str || "").trim()];
+  if (measureHexTextPx(chars.join(""), fontSize) <= maxPx) return chars.join("");
+  while (chars.length > 1) {
+    chars.pop();
+    const cand = `${chars.join("").trimEnd()}…`;
+    if (measureHexTextPx(cand, fontSize) <= maxPx) return cand;
+  }
+  return "…";
+}
+
+function wrapHexTitle(title, { R = 114, fontSize = 12 } = {}) {
+  const clean = String(title || "").replace(/\s+/g, " ").trim();
+  const max1 = hexSafeTextWidth(-60, R, fontSize);
+  if (!clean || measureHexTextPx(clean, fontSize) <= max1) return [clean];
+
+  const maxL0 = hexSafeTextWidth(-66, R, fontSize);
+  const maxL1 = hexSafeTextWidth(-51.5, R, fontSize);
+  const rawTokens = clean.match(/[A-Za-z0-9_.'+]+|\s+|./gu) || [clean];
+  const tokens = [];
+  for (const tok of rawTokens) {
+    if (tok.length > 1 && /^[A-Za-z0-9_.'+]+$/.test(tok) && measureHexTextPx(tok, fontSize) > maxL0) {
+      tokens.push(...tok);
     } else {
-      if (cur) lines.push(cur);
-      cur = w;
-      if (lines.length === maxLines - 1) break;
+      tokens.push(tok);
     }
   }
-  if (cur) lines.push(cur);
-  // Handle single long CJK/no-space token
-  if (lines.length === 1 && lines[0].length > maxChars) {
-    const t = lines[0];
-    return [t.slice(0, maxChars), truncateText(t.slice(maxChars), maxChars)];
+
+  let line0 = "";
+  let idx = 0;
+  for (; idx < tokens.length; idx++) {
+    const tok = tokens[idx];
+    if (!line0 && /^\s+$/.test(tok)) continue;
+    const cand = line0 + tok;
+    if (measureHexTextPx(cand.trimEnd(), fontSize) <= maxL0) {
+      line0 = cand;
+    } else {
+      break;
+    }
   }
-  if (lines.length > maxLines) {
-    const out = lines.slice(0, maxLines);
-    out[maxLines - 1] = truncateText(out[maxLines - 1], maxChars);
-    return out;
+  if (!line0 && idx < tokens.length) {
+    line0 = tokens[idx++];
   }
-  // Ensure last line is truncated if original had more words
-  if (lines.join(" ").length < clean.length) {
-    const last = truncateText(lines[lines.length - 1], maxChars);
-    lines[lines.length - 1] = last.endsWith("…") ? last : `${truncateText(last, maxChars - 1)}…`;
-  }
-  return lines;
+  line0 = line0.trimEnd();
+  const rest = tokens.slice(idx).join("").trim();
+  if (!rest) return [line0];
+  if (measureHexTextPx(rest, fontSize) <= maxL1) return [line0, rest];
+  return [line0, truncateHexLinePx(rest, maxL1, fontSize)];
 }
 
 function hexPositions(count, R, gap = 10) {
@@ -3460,11 +3500,11 @@ function renderHiveSvg(posts, curIdx) {
   const groupHexes = groups.map((g, gi) => {
     const pos = positions[gi];
     const gDone = g.members.filter(isDoneNow).length;
-    const lines = wrapHexTitle(g.title, 15, 2);
-    const titleY = pos.y - (lines.length === 2 ? 68 : 62);
-    const titleSvg = lines.map((ln, li) =>
+    const lines = wrapHexTitle(g.title, { R, fontSize: 12 });
+    const titleY = pos.y - (lines.length === 2 ? 66 : 60);
+    const titleSvg = `<g><title>${esc(g.title)}</title>${lines.map((ln, li) =>
       `<text x="${pos.x.toFixed(1)}" y="${(titleY + li * 14.5).toFixed(1)}" text-anchor="middle" font-size="12" font-weight="650" fill="var(--fg-0)">${esc(ln)}</text>`
-    ).join("");
+    ).join("")}</g>`;
     const countY = titleY + lines.length * 14.5 + 1;
 
     // Sort active/not-done bees before done/retired bees; cap at 5 + "+N" when count > 6
@@ -4141,7 +4181,7 @@ function renderGraph() {
     let span = "";
     if (total >= 2 && posts[0]?.ts && posts[total - 1]?.ts) {
       const dt = new Date(posts[total - 1].ts).getTime() - new Date(posts[0].ts).getTime();
-      if (dt > 0) span = ` over ${fmtSpanDuration(dt)}`;
+      if (dt > 0) span = ` · ${fmtSpanDuration(dt)}`;
     }
     const ms = state.graphMode === "mentions" ? state.mentionsLastStats : null;
     const memberSuffix = ms && ms.shown < ms.total ? ` · 显示 ${ms.shown}/${ms.total} 成员` : "";
