@@ -32,5 +32,5 @@ Global and per-swarm permission policies (`maxSandbox`, `allowNetwork`, `allowCa
 - `#main` is mention-only; specialty channels and `replyTo` threads wake participants without interrupting `@coordinator`.
 - Use `silent: true` to log context without waking anyone.
 - Prefer `swarm2_wait(mode:"all_done", since)` over polling.
-- Pass `thread` and optional `taskSummary` on `swarm2_spawn` (or `swarm2_session(action:"plan")`) to keep Overview & Hive organized into 1–6 outcome-based threads.
+- Pass `thread` and optional `taskSummary` on `swarm2_spawn` (or `swarm2_session(action:"plan")`) to keep Overview & Hive organized into 1–6 outcome-based threads. Keep `thread` / `threads[].title` short for Hive hexagons (4–8 CJK chars or 2–4 English words); put details in `goal`, `taskSummary`, or `brief`.
 - In Antigravity, `swarm2_dashboard` opens the native side pane isolated per conversation via host conversation ID. In other coding agents, `swarm2_dashboard` starts a local `127.0.0.1` Web UI and returns its URL (also available via `node bin/swarm2.mjs ui`).

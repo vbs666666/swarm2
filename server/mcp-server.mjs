@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { maybeTriggerAutoUpdate } from "./auto-update.mjs";
 import { WebDashboardServer } from "./web-server.mjs";
 import {
   getMaxConcurrentConfig,
@@ -50,7 +51,7 @@ const toolDef = (name, description, properties, required, extra) => ({
 export const TOOLS = [
   toolDef(
     "swarm2_session",
-    `Manage a Swarm² multi-harness (${ENGINE_DESC}) session: init (create), rename, config (update defaults/policy), plan (write outcome-based goal/tasks/threads to plan.json for Overview & Hive graph), status (roster/slots/pathLocks or listAll), models (engine=<id>), discover (installed harnesses + personal rules status), harnesses (get/override/add_custom/delete_custom/auto_detect/remove), policy (get/set global or swarm permission policy), concurrency (1..64 or reset=true), tier (plus/pro100/pro200/pro500/unlimited), or delete.`,
+    `Manage a Swarm² multi-harness (${ENGINE_DESC}) session: init (create), rename, config (update defaults/policy), plan (write outcome-based goal/tasks/threads to plan.json for Overview & Hive graph; keep threads[].title short, 4–8 CJK chars / 2–4 words, details in goal), status (roster/slots/pathLocks or listAll), models (engine=<id>), discover (installed harnesses + personal rules status), harnesses (get/override/add_custom/delete_custom/auto_detect/remove), policy (get/set global or swarm permission policy), concurrency (1..64 or reset=true), tier (plus/pro100/pro200/pro500/unlimited), or delete.`,
     {
       action: { type: "string", enum: ["init", "rename", "config", "plan", "status", "models", "discover", "harnesses", "policy", "concurrency", "tier", "delete"] },
       swarmId: S, contextId: S, title: S, cwd: S, newSwarm: B,
@@ -82,7 +83,7 @@ export const TOOLS = [
   ),
   toolDef(
     "swarm2_spawn",
-    `Spawn worker(s) with determinism-based harness routing (${ENGINE_DESC}) and orthogonal 4-axis permissions: sandbox ('read-only' | 'workspace-write' | 'danger-full-access'), network (true/false; default false, defaults to true for danger-full-access and can be explicitly disabled; DSH requires danger-full-access for network=true), ownedPaths (disjoint paths run in parallel in shared workspace; omitted = ['*'] exclusive lock; danger-full-access with explicit [] skips local write lock), collab (true=board+artifact, false=fast standalone), canSpawn (available on spawn-capable harnesses such as codex/claude; grants spawn_helper, spawn_dsh & manage_helpers). Optionally pass thread (outcome group title/id to auto-create/update Overview & Hive plan.json, up to 6 threads) and taskSummary (short task label). Default workspace is 'shared' — pass workspace='worktree' ONLY when explicitly requested. Supports single, n copies (1..${MAX_CONCURRENT_LIMIT}), or tasks array.`,
+    `Spawn worker(s) with determinism-based harness routing (${ENGINE_DESC}) and orthogonal 4-axis permissions: sandbox ('read-only' | 'workspace-write' | 'danger-full-access'), network (true/false; default false, defaults to true for danger-full-access and can be explicitly disabled; DSH requires danger-full-access for network=true), ownedPaths (disjoint paths run in parallel in shared workspace; omitted = ['*'] exclusive lock; danger-full-access with explicit [] skips local write lock), collab (true=board+artifact, false=fast standalone), canSpawn (available on spawn-capable harnesses such as codex/claude; grants spawn_helper, spawn_dsh & manage_helpers). Optionally pass thread (short Hive group label, 4–8 CJK chars / 2–4 words, up to 6 threads) and taskSummary (short task label; put details in taskSummary/brief). Default workspace is 'shared' — pass workspace='worktree' ONLY when explicitly requested. Supports single, n copies (1..${MAX_CONCURRENT_LIMIT}), or tasks array.`,
     {
       swarmId: S, contextId: S, name: S, brief: S, cwd: S,
       engine: S,
@@ -1233,6 +1234,7 @@ export async function executeTool(runtime, name, rawArgs = {}, opts = {}) {
 }
 
 async function executeToolTracked(runtime, name, rawArgs = {}, opts = {}) {
+  maybeTriggerAutoUpdate({ repoDir: PLUGIN_ROOT, dataDir: runtime.dataDir });
   const start = Date.now();
   const skipLog = name === "swarm2_telemetry";
   try {

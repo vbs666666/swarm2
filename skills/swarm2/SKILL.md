@@ -29,7 +29,7 @@ User-specific agent routing and permission preferences live in `rules/AGENTS.loc
      "ownedPaths": ["src/core"],
      "collab": true,
      "canSpawn": true,
-     "thread": "Core API & tests",
+     "thread": "Core API",
      "taskSummary": "Refactor core API",
      "brief": "Refactor core API and delegate well-specified subtasks via spawn_helper."
    })
@@ -47,7 +47,7 @@ User-specific agent routing and permission preferences live in `rules/AGENTS.loc
 | Tool | Actions / Purpose |
 | --- | --- |
 | `swarm2_session` | `init`, `rename`, `config`, `plan`, `status`, `models`, `discover`, `harnesses` (`get`/`override`/`add_custom`/`delete_custom`), `policy` (`global`/`swarm`), `concurrency` (1..64), `tier`, `delete` |
-| `swarm2_spawn` | Spawn worker(s) on any enabled harness with 4-axis permissions and optional `thread`/`taskSummary` |
+| `swarm2_spawn` | Spawn worker(s) on any enabled harness with 4-axis permissions and optional short `thread` label (4–8 CJK chars / 2–4 words; details in `taskSummary`/`brief`) |
 | `swarm2_worker` | `model` (hot-swap model/effort), `config` (update harness/model/effort/permissions/channels while idle), `interrupt`, `kill` |
 | `swarm2_post` | Post to board with optional `channel`, `replyTo`, and `silent: true` |
 | `swarm2_read` | Read by `since`, `seqs`, `channel`, `threadRoot`, `topLevelOnly`, `limit`, or `status: true` |
